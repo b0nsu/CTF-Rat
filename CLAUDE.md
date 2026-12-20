@@ -93,7 +93,7 @@ pwn      pwnkit / pwnstage / primitives.template.py   프리미티브·익스 �
          pwncalc / pwnleak / pwnpayload / pwnropcheck / pwncrash / pwnscope / pwnclean / pkflag
          pwngadget <bin> "<query>"   bounded ROP 가젯 검색 캐시(ROPgadget/ropper 래퍼, tool-result envelope)
          pwnlibc identify --leak sym=0x..   leak→libc 식별+오프셋(DB: `index build`, 미매칭은 unknown, 추측금지)
-버스     state              STATE.jsonl (+`compact --budget-tokens N`)
+버스     state              STATE.jsonl (+`compact --budget-tokens N`; `state artifact put|get|verify`로 챌린지 `.rat` object store에 evidence 기록/조회 — PASS 승격 아님)
 계측     rat-metrics        세션 duplicate/cache/time-to-flag + first_dimensions/first_action/commitment/decision_revision/first_skill 집계(read-only)
 벤치     ratbench           챌린지 스위트 러너(Mode A 스크립티드/결정론 · Mode B 외부CLI 온디맨드) + `report --schema legacy|v3`→LEADERBOARD
 학습     pklearn            learned/ 레슨 증류(distill/promote/gaps/used) — 증거 수집만, 자동요약 금지

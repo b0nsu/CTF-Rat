@@ -218,6 +218,26 @@ def main():
         fpath = state_file(a[1]); a = a[2:]
     if not a:
         show(fpath); return
+    # #153: documented front-door for the content-addressed artifact store, so
+    # recording evidence for a non-ELF / remote-oracle / manual solve no longer
+    # needs the undocumented `python3 -m ratlib.artifact …` invocation. This only
+    # exposes the existing store CLI (put/get/verify/gc); it does NOT mint a PASS
+    # or bypass the completion gate — a direct-evidence *producer* for those solve
+    # kinds is separate work (see issue #153).
+    if a[0] == "artifact":
+        import ratlib.artifact as _artifact
+        argv = a[1:]
+        # Default the store root to this challenge's .rat unless --root is given.
+        if "--root" not in argv:
+            chal_dir = os.path.dirname(fpath) if fpath else os.getcwd()
+            argv = ["--root", os.path.join(chal_dir, ".rat")] + argv
+        saved = sys.argv
+        try:
+            sys.argv = ["state artifact"] + argv
+            _artifact.main()
+        finally:
+            sys.argv = saved
+        return
     # STATE v2 is canonical. Legacy v1 is explicit inspection/import only.
     if a[0] == "migrate":
         if a[1:] not in (["--to-v2"], ["--to-v2", "--dry-run"]):
