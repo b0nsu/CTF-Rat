@@ -40,6 +40,12 @@ def _checkpoint_path(root: str, checkpoint_id: str) -> str:
     if not isinstance(checkpoint_id, str) or not _CHECKPOINT_ID.fullmatch(checkpoint_id):
         raise CheckpointError("invalid checkpoint id")
     directory=os.path.join(os.path.abspath(root), ".rat", "checkpoints")
+    # Reject a symlinked checkpoints directory: otherwise realpath() would adopt
+    # the link target as the confinement boundary, so a checkpoint from outside
+    # the challenge's own directory would pass the commonpath check (review
+    # finding). The file itself is checked for symlinks below.
+    if os.path.islink(directory):
+        raise CheckpointError("checkpoint directory must not be a symlink")
     directory_real=os.path.realpath(directory)
     path=os.path.join(directory, checkpoint_id + ".json")
     try:

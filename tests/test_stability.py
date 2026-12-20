@@ -577,6 +577,51 @@ class NewchalTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 4)
             self.assertIn("dockerfile not found", completed.stderr)
 
+    def test_f9_symlinked_dockerfile_destination_is_rejected(self):
+        # Review finding: a pre-existing ./Dockerfile symlink in the solve dir must
+        # not be written through (copy would follow it outside the solve dir).
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_home(temp)
+            binary = os.path.join(temp, "chall")
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
+            solve = os.path.join(temp, "solve", "dock_sym")
+            os.makedirs(solve)
+            archive = os.path.join(temp, "archive"); os.makedirs(archive)
+            os.symlink(os.path.join(archive, "Dockerfile"),
+                       os.path.join(solve, "Dockerfile"))
+            df = os.path.join(temp, "env"); os.makedirs(df)
+            dockerfile = os.path.join(df, "Dockerfile")
+            with open(dockerfile, "w") as f: f.write("FROM scratch\n")
+            completed = subprocess.run(
+                [os.path.join(BIN, "newchal"), "dock_sym", binary,
+                 "--dockerfile", dockerfile],
+                env=dict(os.environ, CTF_HOME=temp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 5)
+            self.assertIn("symlink or non-regular", completed.stderr)
+            self.assertFalse(os.path.isfile(os.path.join(archive, "Dockerfile")))
+
+    def test_f9_explicit_dockerfile_conflicting_with_existing_fails_loud(self):
+        # Review finding: an explicit --dockerfile that differs from an existing
+        # solve Dockerfile must not be silently ignored.
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_home(temp)
+            binary = os.path.join(temp, "chall")
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
+            solve = os.path.join(temp, "solve", "dock_conf")
+            os.makedirs(solve)
+            with open(os.path.join(solve, "Dockerfile"), "w") as f: f.write("FROM old\n")
+            df = os.path.join(temp, "env"); os.makedirs(df)
+            dockerfile = os.path.join(df, "Dockerfile")
+            with open(dockerfile, "w") as f: f.write("FROM new\n")
+            completed = subprocess.run(
+                [os.path.join(BIN, "newchal"), "dock_conf", binary,
+                 "--dockerfile", dockerfile],
+                env=dict(os.environ, CTF_HOME=temp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 5)
+            self.assertIn("differs from the explicit", completed.stderr)
+
     def test_f9_dockerfile_still_reserved_for_artifact_role(self):
         # --artifact must still reject a file named Dockerfile (reserved dest);
         # --dockerfile is the supported path, not a new --artifact collision.

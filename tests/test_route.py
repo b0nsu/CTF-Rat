@@ -156,6 +156,18 @@ class RouterV2(unittest.TestCase):
         self.assertEqual(doc["decision"]["action"],"rat query pwn")
         self.assertNotIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
 
+    def test_f8_strong_overflow_sink_is_an_input_surface_not_compute_only(self):
+        # Review follow-up: a STRONG overflow sink (strcpy on argv/env) is itself
+        # an attacker-reachable input path. It must NOT be classified compute-only
+        # (that would discard a real stack-overflow PWN surface).
+        doc=route(profile={"imports":["strcpy","printf"]},
+                  revq={"functions":[{"name":"main","addr":0x401000}],
+                        "imports":["strcpy","printf"]},
+                  binary_digest="sha256:"+"d"*64)
+        self.assertNotIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
+        self.assertIsNotNone(doc["decision"])
+        self.assertEqual(doc["decision"]["action"],"rat query pwn")
+
     def test_f8_discriminator_absent_when_another_rev_lead_competes(self):
         # compute-only but a checker lead already competes: keep the checker
         # recommendation and do not inject the compute-only discriminator.

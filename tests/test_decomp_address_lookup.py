@@ -138,6 +138,24 @@ exit 66
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("return 3", result.stdout)
 
+    def test_f7_revq_angr_address_is_rebased_not_searched_raw(self):
+        # Review finding: a revq (angr) address must be rebased before matching;
+        # it must NOT match an unrelated Ghidra function that shares the raw angr
+        # value. Index has both the rebased real function (0x101348) and a decoy
+        # at the raw angr value (0x401348); main=0x401348 must resolve to real.
+        binary = Path(self.temp.name) / "decoy"
+        binary.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 10 + b"\x03\0")  # elf-pie
+        cache = Path(str(binary) + ".decomp"); cache.mkdir()
+        (cache / "_index.txt").write_text(
+            "00101348\tFUN_00101348\t8\treal\n00401348\tFUN_00401348\t8\tdecoy\n")
+        (cache / "real.c").write_text("int real(void){return 1;}\n")
+        (cache / "decoy.c").write_text("int decoy(void){return 2;}\n")
+        (cache / ".rat-decomp-status.json").write_text(json.dumps({"image_base": "100000"}))
+        self._write_revq(binary, [{"name": "main", "addr": 0x401348}])
+        status, path, _, _ = self.lookup(binary, "main")
+        self.assertEqual(status, "hit")
+        self.assertTrue(path.endswith("real.c"), path)
+
     def test_f7_revq_mapping_ignored_when_digest_mismatches(self):
         # A revq cache left over from a different binary must not mis-resolve the
         # name; a stale/foreign mapping is ignored, not trusted.

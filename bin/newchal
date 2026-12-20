@@ -70,16 +70,22 @@ if kind in ("unknown", "data-candidate"):
     path = sys.argv[1]
     with open(path, "rb") as fh:
         head = fh.read(16)
-    # CPython .pyc magic: 2 bytes + b"\r\n" (the trailing \r\n is a fixed marker).
-    if len(head) >= 4 and head[2:4] == b"\r\n":
-        magic = head[:4]
-        host_magic = importlib.util.MAGIC_NUMBER
+    # Check the .py source suffix FIRST: a text .py whose first line happens to
+    # be a 2-char comment with Windows line endings (e.g. "#x\r\n") would
+    # otherwise match the .pyc magic shape and be misclassified (review finding).
+    # CPython .pyc magic is 2 bytes + b"\r\n"; only trust that shape for a .pyc
+    # suffix, or for an extensionless file whose magic matches a real CPython
+    # magic number (so arbitrary "??\r\n" text is not taken as bytecode).
+    magic = head[:4]
+    host_magic = importlib.util.MAGIC_NUMBER
+    looks_pyc = len(head) >= 4 and head[2:4] == b"\r\n"
+    if path.endswith(".py"):
+        kind = "python-source"
+    elif looks_pyc and (path.endswith(".pyc") or magic == host_magic):
         verno = struct.unpack("<H", head[:2])[0]
         ok = "match" if magic == host_magic else "MISMATCH"
         print("pyc-magic:%d:%s" % (verno, ok), file=sys.stderr)
         kind = "python-bytecode"
-    elif path.endswith(".py"):
-        kind = "python-source"
 print(kind)
 PY
 )"
@@ -225,8 +231,21 @@ else
     if [ -f "$cand" ]; then DOCKER_SRC="$cand"; break; fi
   done
 fi
-if [ -n "$DOCKER_SRC" ] && [ ! -f ./Dockerfile ]; then
-  cp -- "$DOCKER_SRC" ./Dockerfile 2>/dev/null || true
+# A pre-existing ./Dockerfile destination that is a symlink (or a non-regular
+# file) must not be written through: copying would follow the link outside the
+# solve directory (review finding). Reject it explicitly.
+if [ -L ./Dockerfile ] || { [ -e ./Dockerfile ] && [ ! -f ./Dockerfile ]; }; then
+  echo "[newchal:err] solve Dockerfile destination is a symlink or non-regular file" >&2; exit 5
+fi
+if [ -n "$DOCKER_SRC" ]; then
+  if [ ! -e ./Dockerfile ]; then
+    cp -- "$DOCKER_SRC" ./Dockerfile 2>/dev/null || true
+  elif [ -n "$DOCKERFILE_ABS" ] && ! cmp -s -- "$DOCKER_SRC" ./Dockerfile; then
+    # An explicitly supplied Dockerfile that differs from an existing one is a
+    # provenance conflict; fail loudly instead of silently keeping the old recipe.
+    echo "[newchal:err] existing solve Dockerfile differs from the explicit --dockerfile; remove it to replace" >&2
+    exit 5
+  fi
 fi
 # pwninit: 매칭 ld fetch + patchelf. --no-template(중복 방지), timeout, 라이브 출력
 pwninit_status="not-run"; pwninit_rc=""

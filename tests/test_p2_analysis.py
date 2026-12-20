@@ -229,5 +229,29 @@ class ProfileElfProtections(unittest.TestCase):
   self.assertEqual(d1["summary"]["coverage_omitted"],d2["summary"]["coverage_omitted"])
   self.assertEqual(sorted(p1["imports"]),sorted(p2["imports"]))
   self.assertEqual(p1["facts"],p2["facts"])
+ def test_coverage_is_honest_when_dynamic_symbol_scan_unavailable(self):
+  # Review finding: when readelf's dynamic-symbol scan does not run (readelf
+  # missing/errored), the profile must NOT claim dynamic-symbol coverage nor
+  # assert "no __stack_chk_fail import found"; it reports the scan as unavailable.
+  exe=self._compile("canary3","-no-pie","-fno-pie","-fstack-protector-all")
+  # A PATH that keeps gcc's deps but shadows readelf with a failing stub.
+  shim=self.work/"shim"; shim.mkdir()
+  (shim/"readelf").write_text("#!/bin/sh\nexit 127\n"); (shim/"readelf").chmod(0o755)
+  env=dict(os.environ, PATH=str(shim)+os.pathsep+os.environ.get("PATH",""))
+  p=subprocess.run([str(BIN/"rat-profile"),str(exe),"--store",str(self.store),
+                    "--format","json","--no-cache"],text=True,capture_output=True,env=env)
+  self.assertEqual(p.returncode,0,p.stderr)
+  doc=json.loads(p.stdout)
+  get=__import__("ratlib.artifact",fromlist=["get"]).get
+  prof=json.loads(get(doc["artifacts"][0]["digest"],root=str(self.store)))
+  kinds={f["kind"] for f in prof["facts"]}
+  # still recognized as ELF via the header, but the dynsym scan is marked not-run
+  self.assertIn("elf.dynsym-scanned",kinds)
+  scanned={f["kind"]:f["value"] for f in prof["facts"]}["elf.dynsym-scanned"]
+  self.assertFalse(scanned)
+  self.assertIn("dynamic-symbol scan unavailable",doc["summary"]["coverage"])
+  # canary is unknown (scan unavailable), never asserted absent
+  self.assertNotIn("elf.canary",kinds)
+  self.assertTrue(any("scan unavailable" in o for o in doc["summary"]["coverage_omitted"]))
 
 if __name__=="__main__": unittest.main()

@@ -195,7 +195,12 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                            "fgets","fread","fscanf","getline","getchar",
                            "fopen","open","open64","openat","recv","recvfrom",
                            "recvmsg","getenv","secure_getenv"}
-    has_input_surface=bool(imports & INPUT_SURFACE_IMPORTS)
+    # A STRONG overflow sink (gets/strcpy/strcat/sprintf/scanf…) is itself an
+    # attacker-reachable input path (argv/env copied into a buffer), so its
+    # presence also means NOT compute-only.  Omitting these would false-positive
+    # a classic argv/strcpy stack-overflow crackme as compute-only and discard a
+    # real PWN surface — exactly the failure F8 warns against.
+    has_input_surface=bool(imports & (INPUT_SURFACE_IMPORTS | STRONG))
     compute_only=not has_input_surface
     runtimes=runtime_context(imports|function_names)
     if runtimes:

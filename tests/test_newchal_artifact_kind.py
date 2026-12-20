@@ -112,6 +112,17 @@ class NewchalArtifactKindTests(unittest.TestCase):
         self._assert_source_safe_stub(proc, text)
         self.assertIn("Unclassified artifact", text)
 
+    def test_py_source_with_crlf_comment_is_not_misread_as_bytecode(self):
+        # Review finding: a .py whose first line is a 2-char comment with CRLF
+        # ("#x\r\n") matches the .pyc magic shape. The .py suffix must win so it
+        # is classified source, not bytecode with a bogus magic diagnostic.
+        proc, text = self._scaffold(
+            "weird.py", lambda p: p.write_bytes(b"#x\r\nprint('hi')\n"))
+        self._assert_source_safe_stub(proc, text)
+        self.assertIn("Python source", text)
+        self.assertNotIn("Python bytecode", text)
+        self.assertNotIn("pyc-magic:", proc.stderr)
+
     def test_real_elf_still_gets_elf_scaffold(self):
         # Regression: a genuine ELF must keep the executable ELF scaffold.
         gcc = shutil.which("gcc")

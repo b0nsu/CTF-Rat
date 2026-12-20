@@ -131,22 +131,39 @@ def resolve(binary: str, cache: str, request: str) -> tuple[str, str, str, str]:
 
     match = ADDRESS.fullmatch(request)
     spelling = None
+    from_revq = False
     if match:
         spelling, digits = match.groups()
         address = int(digits, 16)
     else:
         # F7: a non-numeric request the Ghidra index does not name (e.g. `main`
         # on a stripped PIE indexed only as FUN_<addr>).  revq may have recovered
-        # the name -> angr address; translate it through the normal rebase path
-        # below instead of failing with unknown.
+        # the name -> angr address.  A revq address is ALWAYS angr's load-based
+        # address, never a Ghidra/file address, so it must be rebased before it
+        # is matched against the index and must NOT be searched unrebased: an
+        # unrelated Ghidra function that happens to share the raw angr value
+        # would otherwise be returned (review finding).
         revq_addr = revq_name_address(binary, request)
         if revq_addr is None:
             return "unknown", "-", "-", "-"
         address = revq_addr
+        from_revq = True
     kind = binary_kind(binary)
     base = image_base(cache)
-    candidates = [address]
-    if kind == "elf-pie" and base is not None and spelling != "FUN_":
+    # A revq (angr) address is only meaningful after rebasing to the index's
+    # address space; do not seed the unrebased value as a candidate for it.
+    candidates = [] if from_revq else [address]
+    if from_revq:
+        if kind == "elf-pie":
+            if base is None:
+                return "unknown", "-", "-", "-"  # cannot place an angr addr without the base
+            candidates.append(address - ANGR_PIE_BASE + base if address >= ANGR_PIE_BASE
+                              else address + base)
+        else:
+            # Non-PIE: angr load base == file base, so the angr address is the
+            # Ghidra address directly.
+            candidates.append(address)
+    elif kind == "elf-pie" and base is not None and spelling != "FUN_":
         if address >= ANGR_PIE_BASE:
             candidates.append(address - ANGR_PIE_BASE + base)
         elif spelling is None:

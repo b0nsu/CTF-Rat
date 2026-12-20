@@ -150,6 +150,19 @@ class CheckpointAuthorityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checkpoint active"):
                 Stream(root).append("checkpoint.created", malformed)
 
+    def test_symlinked_checkpoint_directory_is_rejected(self):
+        # Review finding: if .rat/checkpoints itself is a symlink, realpath() would
+        # adopt the link target as the confinement boundary, so a checkpoint from
+        # another location would pass the commonpath check. The directory link
+        # must be rejected before confinement is computed.
+        with tempfile.TemporaryDirectory() as root:
+            real=os.path.join(root, "elsewhere", "checkpoints")
+            os.makedirs(real)
+            os.makedirs(os.path.join(root, ".rat"))
+            os.symlink(real, os.path.join(root, ".rat", "checkpoints"))
+            with self.assertRaisesRegex(CheckpointError, "directory must not be a symlink"):
+                load_checkpoint(root, "checkpoint_" + "a" * 32)
+
     def test_traversal_symlink_malformed_schema_and_id_mismatch_are_rejected(self):
         with tempfile.TemporaryDirectory() as root:
             checkpoint=enter(root, "solve-P0")

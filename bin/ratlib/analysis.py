@@ -257,11 +257,17 @@ def profile(a):
         file_desc=fileout.split(": ",1)[1] if ": " in fileout else fileout
         readelf_h=command(["readelf","-hW",a.binary],a.timeout).stdout.preview.decode(errors="replace")
         readelf_l=command(["readelf","-lW",a.binary],a.timeout).stdout.preview.decode(errors="replace")
-        readelf_s=command(["readelf","-sW",a.binary],a.timeout).stdout.preview.decode(errors="replace")
+        readelf_s_res=command(["readelf","-sW",a.binary],a.timeout)
+        readelf_s=readelf_s_res.stdout.preview.decode(errors="replace")
+        # Whether the dynamic-symbol scan actually ran. If readelf is missing or
+        # errored, an empty import list means "not scanned", not "no imports"
+        # (review finding); record it so coverage/omitted stay honest on hit+miss.
+        dynsym_scanned=readelf_s_res.exit_code==0 and bool(readelf_s.strip())
         is_elf=file_desc.startswith("ELF ") or _elf_header_type(readelf_h) in ("exec","dyn","rel","core")
         facts.append({"kind":"format","value":fileout,"quality":"direct"})
         if is_elf:
             facts.extend(_elf_protections(readelf_h,readelf_l))
+            facts.append({"kind":"elf.dynsym-scanned","value":bool(dynsym_scanned),"quality":"direct"})
         imports=_elf_undefined_imports(readelf_s) if is_elf else []
         if is_elf:
             canary_fact=_elf_canary_fact(imports)
@@ -285,7 +291,15 @@ def profile(a):
     # only emitted for an ELF; this survives both miss and hit paths without
     # re-parsing the path-prefixed `file` string.
     is_elf=any(f["kind"].startswith("elf.") for f in facts)
-    coverage="elf-header+program-header+dynamic-symbols" if is_elf else "format-only; ELF protection facts skipped"
+    dynsym_scanned=any(f["kind"]=="elf.dynsym-scanned" and f["value"] for f in facts)
+    if not is_elf:
+        coverage="format-only; ELF protection facts skipped"
+    elif dynsym_scanned:
+        coverage="elf-header+program-header+dynamic-symbols"
+    else:
+        # readelf's dynamic-symbol scan did not run/produce output; do not claim
+        # dynamic-symbol coverage we did not achieve (review finding).
+        coverage="elf-header+program-header; dynamic-symbol scan unavailable"
     # Be honest about what the protection scan could not determine.  A canary
     # fact is only emitted when __stack_chk_fail is an undefined dynamic symbol;
     # its absence is "unknown", not "no canary" (F5).  NX is likewise omitted
@@ -294,7 +308,10 @@ def profile(a):
     omitted=[]
     if is_elf:
         if not any(f["kind"]=="elf.canary" for f in facts):
-            omitted.append("elf.canary (no __stack_chk_fail dynamic import; canary unknown, not absent)")
+            if dynsym_scanned:
+                omitted.append("elf.canary (no __stack_chk_fail dynamic import; canary unknown, not absent)")
+            else:
+                omitted.append("elf.canary (dynamic-symbol scan unavailable; canary unknown)")
         if not any(f["kind"]=="elf.nx" for f in facts):
             omitted.append("elf.nx (no GNU_STACK program header)")
     doc=envelope("rat-profile",a.binary,a,{"format":next((f["value"] for f in facts if f["kind"]=="format"),""),"fact_count":len(facts),"signal_count":len(signals),"route_count":len(routes),"coverage":coverage,"coverage_omitted":omitted,"skipped_analyzers":[] if is_elf else ["elf-protections"]},arts,started=started)
