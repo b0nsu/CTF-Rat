@@ -55,6 +55,25 @@ if kind == "unknown":
             kind = inspect_raw(sys.argv[1])["kind"]
     else:
         kind = inspect_raw(sys.argv[1])["kind"]
+# F4: an interpreted source or Python bytecode artifact is not an ELF and must
+# not be handed pwntools ELF(). The ELF/raw/Wasm classifiers leave both at
+# "unknown"; identify them so the scaffold emits a source-safe harness and a
+# .pyc gets a magic/version diagnostic before any run attempt.
+if kind in ("unknown", "data-candidate"):
+    import importlib.util, struct
+    path = sys.argv[1]
+    with open(path, "rb") as fh:
+        head = fh.read(16)
+    # CPython .pyc magic: 2 bytes + b"\r\n" (the trailing \r\n is a fixed marker).
+    if len(head) >= 4 and head[2:4] == b"\r\n":
+        magic = head[:4]
+        host_magic = importlib.util.MAGIC_NUMBER
+        verno = struct.unpack("<H", head[:2])[0]
+        ok = "match" if magic == host_magic else "MISMATCH"
+        print("pyc-magic:%d:%s" % (verno, ok), file=sys.stderr)
+        kind = "python-bytecode"
+    elif path.endswith(".py"):
+        kind = "python-source"
 print(kind)
 PY
 )"
@@ -237,6 +256,31 @@ if KIND == "wasm-core-v1":
         'print(json.dumps(inv, ensure_ascii=False, indent=2))\n'
         '# TODO: invoke exports via the provided runtime; see run.json for host wiring.\n'
         'raise SystemExit("Configure the Wasm runtime harness first (see run.json)")\n' % BN)
+    raise SystemExit(0)
+if KIND in {"python-source", "python-bytecode", "unknown", "data-candidate"}:
+    # F4: source, Python bytecode, or an unclassified artifact is NOT an ELF.
+    # Emit a bounded, source-safe stub instead of a pwntools ELF() scaffold that
+    # would fail at import and mislead the PWN checklist / GDB `b main`.
+    if KIND == "python-source":
+        hint = ("# Python source: read %s directly; drive it through the "
+                "challenge-provided\n# interpreter/runtime (see run.json). "
+                "This is not an ELF; pwntools ELF() does not apply.\n" % BN)
+    elif KIND == "python-bytecode":
+        hint = ("# Python bytecode (.pyc): decompile/disassemble with "
+                "`python3 -m dis`, uncompyle6,\n# or decompyle3, and verify the "
+                "pyc magic matches an available interpreter before running\n"
+                "# (newchal printed a pyc-magic:<ver>:<match|MISMATCH> note on "
+                "stderr). Not an ELF.\n")
+    else:
+        hint = ("# Unclassified artifact: NOT identified as ELF, raw/boot image, "
+                "Wasm, or Python.\n# Identify the real format (file(1), xxd, "
+                "binwalk) before choosing a harness;\n# do not assume pwntools "
+                "ELF() applies.\n")
+    open(os.path.join(D,"exploit.py"),"w").write(
+        '#!/usr/bin/env python3\n' + hint +
+        'raise SystemExit("Unsupported artifact kind %r for the ELF exploit '
+        'template; configure a format-appropriate harness first (see run.json)")\n'
+        % KIND)
     raise SystemExit(0)
 exe = "%s_patched" % BN if TRANSFORM_STATUS == "success" and os.path.exists(os.path.join(D,"%s_patched"%BN)) else BN
 haslibc = os.path.exists(os.path.join(D,"libc.so.6"))

@@ -514,7 +514,10 @@ class NewchalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.make_home(temp)
             binary = os.path.join(temp, "incoming.bin")
-            with open(binary, "wb") as f: f.write(b"fixture")
+            # Must look like an ELF so newchal emits the ELF scaffold (with the
+            # remote() branch this test asserts); a non-ELF fixture now takes the
+            # F4 source-safe stub path instead.
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
             with open(os.path.join(temp, "Dockerfile"), "w") as f: f.write("FROM scratch\n")
             incoming = os.path.join(temp, "incoming-run.json")
             source = new_direct_manifest("safe_slug", binary, None, "host.test:31337")
