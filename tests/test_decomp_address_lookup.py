@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+
 from ratlib.decomp_cache import write_meta
 
 
@@ -111,6 +113,47 @@ exit 66
         result = self.run_decomp(pie, "sub_401348")
         self.assertEqual(result.returncode, 1)
         self.assertFalse(self.calls.exists())
+
+    def _write_revq(self, binary, functions):
+        import hashlib
+        digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+        Path(str(binary) + ".revq.json").write_text(json.dumps({
+            "schema": "rat.revq/v1", "engine": "angr", "sha256": digest,
+            "functions": functions,
+        }))
+
+    def test_f7_stripped_pie_name_resolves_via_revq_mapping(self):
+        # F7: Ghidra index only has FUN_0010f18a; revq recovered main=0x40f18a
+        # (angr load base 0x400000).  `decomp ... main` must rebase the revq angr
+        # address (0x40f18a -> 0x10f18a with observed base 0x100000) to the Ghidra
+        # function instead of failing unknown.
+        pie = self.fixture("mechagolem", b"\x7fELF\x02\x01" + b"\0" * 10 + b"\x03\0",
+                           0x10f18a, 0x100000)
+        self._write_revq(pie, [{"name": "main", "addr": 0x40f18a}])
+        status, path, ghidra_addr, file_vma = self.lookup(pie, "main")
+        self.assertEqual(status, "hit")
+        self.assertTrue(path.endswith(".c"))
+        # end to end: decomp returns the already-exported Ghidra function body
+        result = self.run_decomp(pie, "main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("return 3", result.stdout)
+
+    def test_f7_revq_mapping_ignored_when_digest_mismatches(self):
+        # A revq cache left over from a different binary must not mis-resolve the
+        # name; a stale/foreign mapping is ignored, not trusted.
+        pie = self.fixture("pie", b"\x7fELF\x02\x01" + b"\0" * 10 + b"\x03\0", 0x101348, 0x100000)
+        Path(str(pie) + ".revq.json").write_text(json.dumps({
+            "schema": "rat.revq/v1", "engine": "angr",
+            "sha256": "0" * 64,  # does not match the fixture binary
+            "functions": [{"name": "main", "addr": 0x401348}],
+        }))
+        self.assertEqual(self.lookup(pie, "main"), ["unknown", "-", "-", "-"])
+
+    def test_f7_unknown_name_without_revq_still_unknown(self):
+        # No revq cache at all: a non-numeric name the Ghidra index lacks stays
+        # unknown (unchanged behavior for the common case).
+        pie = self.fixture("pie", b"\x7fELF\x02\x01" + b"\0" * 10 + b"\x03\0", 0x101348, 0x100000)
+        self.assertEqual(self.lookup(pie, "main"), ["unknown", "-", "-", "-"])
 
 
 if __name__ == "__main__":

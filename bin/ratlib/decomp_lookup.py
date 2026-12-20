@@ -5,6 +5,7 @@ requests may need translation from revq/angr's 0x400000 load base.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,56 @@ import sys
 
 ANGR_PIE_BASE = 0x400000
 ADDRESS = re.compile(r"^(?:(sub_|FUN_))?(?:0[xX])?([0-9a-fA-F]+)$")
+
+# Bounded ceiling on the revq function table we are willing to scan for a name
+# mapping; a stripped PIE's recovered table is small, and this keeps the lookup
+# read cheap and refuses a pathological cache file.
+_REVQ_MAX_FUNCTIONS = 100_000
+
+
+def _binary_sha256(path: str) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def revq_name_address(binary: str, name: str) -> int | None:
+    """angr/revq address for *name* from the digest-matched <bin>.revq.json map.
+
+    revq recovers symbol names (e.g. ``main`` on a stripped PIE from ``_start``)
+    that the Ghidra index only knows as ``FUN_<addr>``.  The mapping is bound to
+    the binary's sha256, so a stale cache for a different binary is ignored
+    rather than mis-resolving the request.  Addresses are angr's (0x400000 load
+    base for ET_DYN) and must still go through the normal rebase path.
+    """
+    cache_file = binary + ".revq.json"
+    try:
+        with open(cache_file, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    recorded = data.get("sha256")
+    actual = _binary_sha256(binary)
+    if not isinstance(recorded, str) or actual is None or recorded != actual:
+        return None  # stale or foreign cache: do not trust its mapping
+    functions = data.get("functions")
+    if not isinstance(functions, list):
+        return None
+    for func in functions[:_REVQ_MAX_FUNCTIONS]:
+        if not isinstance(func, dict):
+            continue
+        if func.get("name") == name:
+            addr = func.get("addr")
+            if isinstance(addr, int) and not isinstance(addr, bool):
+                return addr
+    return None
 
 
 def binary_kind(path: str) -> str:
@@ -79,10 +130,19 @@ def resolve(binary: str, cache: str, request: str) -> tuple[str, str, str, str]:
         return "hit", direct, "-", "-"
 
     match = ADDRESS.fullmatch(request)
-    if not match:
-        return "unknown", "-", "-", "-"
-    spelling, digits = match.groups()
-    address = int(digits, 16)
+    spelling = None
+    if match:
+        spelling, digits = match.groups()
+        address = int(digits, 16)
+    else:
+        # F7: a non-numeric request the Ghidra index does not name (e.g. `main`
+        # on a stripped PIE indexed only as FUN_<addr>).  revq may have recovered
+        # the name -> angr address; translate it through the normal rebase path
+        # below instead of failing with unknown.
+        revq_addr = revq_name_address(binary, request)
+        if revq_addr is None:
+            return "unknown", "-", "-", "-"
+        address = revq_addr
     kind = binary_kind(binary)
     base = image_base(cache)
     candidates = [address]
