@@ -185,6 +185,18 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                                ["kernel-image"],"kernel structure supplies the prerequisite for bounded analysis",
                                resolves=["ELF vmlinux required before function analysis" if boot else "inspect the selected kernel function using recovered symbols"],
                                expected_evidence="structured-static",cost="medium" if boot else "low",blocking=True))
+    # F8: a compute-only program (no external input surface) can import
+    # malloc/free/memcpy purely for internal use.  Those imports must not let an
+    # import-only PWN probe become the sole recommendation.  We detect the
+    # *absence* of any attacker-controlled input import conservatively: if any
+    # stdin/file/socket/env input symbol is present we do NOT claim compute-only
+    # (false "compute-only" would discard a real PWN surface, which is worse).
+    INPUT_SURFACE_IMPORTS={"read","gets","scanf","__isoc99_scanf","__isoc99_sscanf",
+                           "fgets","fread","fscanf","getline","getchar",
+                           "fopen","open","open64","openat","recv","recvfrom",
+                           "recvmsg","getenv","secure_getenv"}
+    has_input_surface=bool(imports & INPUT_SURFACE_IMPORTS)
+    compute_only=not has_input_surface
     runtimes=runtime_context(imports|function_names)
     if runtimes:
         _sig(signals,"runtime-symbols",runtimes,"heuristic")
@@ -227,6 +239,7 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                                "kernel tooling requires environment confirmation",
                                resolves=["whether the artifact and environment are actually a kernel target"],
                                expected_evidence="structured-static",blocking=True))
+    pwn_import_action=False
     hits=sorted(imports&HEAP)
     if hits:
         _sig(signals,"heap-imports",hits,"fact"); _add(dimensions["vulnerability_surfaces"],"heap-lifetime-candidate"); _add(leads,"heap-lifetime")
@@ -236,6 +249,7 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                                    "allocator use calls for bounded lifetime inspection",
                                    resolves=["whether allocator lifetime, reuse, or overlap is attacker-controlled"],
                                    expected_evidence="structured-static"))
+            pwn_import_action=True
     fh,ih=sorted(imports&FORMAT),sorted(imports&INPUT)
     if fh and ih:
         _sig(signals,"format-input-imports",sorted(set(fh+ih)),"fact"); _add(dimensions["vulnerability_surfaces"],"format-string-candidate"); _add(leads,"format-string")
@@ -259,6 +273,7 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                                    resolves=["whether input reaches an overwrite-capable callsite before measuring PC control"],
                                    expected_evidence="structured-static",specificity="general" if runtime_copy else "bounded",
                                    candidate_imports=hits))
+            pwn_import_action=True
     checker=[]; checker_evidence={}
     for item in interesting or []:
         if not isinstance(item,dict) or not _func(revq,item.get("func")): continue
@@ -302,6 +317,29 @@ def route(*,profile=None,revq=None,interesting=None,binary_digest=None,probe_fee
                                "interesting code requires an oracle before symbolic execution",
                                resolves=["where the bounded success/failure oracle is"],
                                expected_evidence="structured-static"))
+    # F8: when the ONLY leads are import-only PWN probes (heap/overflow) and no
+    # input surface was detected, the program may be compute-only reversing. Add
+    # a competing bounded REV discriminator so the import-only PWN probe is not
+    # the sole maximal candidate (decision -> null until the surface is known).
+    # Done only when no non-PWN action already competes (e.g. a checker/vm/oracle
+    # lead), so a real REV lead keeps its recommendation. Not a PWN-vs-REV class
+    # lock: a real input surface skips this, and the discriminator can itself
+    # confirm an input path and revive the PWN lead.
+    non_pwn_action=any(a["query"]!="rat query pwn" for a in actions)
+    if pwn_import_action and compute_only and not non_pwn_action:
+        # Absence of any input-surface import is as static a fact as the presence
+        # of the allocator/overflow imports, so this competes on equal quality
+        # rather than being a weaker heuristic the PWN probe would dominate.
+        _sig(signals,"no-input-surface-imports",sorted(imports&(HEAP|OVERFLOW|FORMAT)),"fact")
+        _add(dimensions["program_shapes"],"compute-only-candidate")
+        _add(leads,"compute-only")
+        _add(unresolved,"no stdin/file/socket/env input import observed; allocator/overflow imports may be internal, so an attacker-controlled surface is unconfirmed")
+        entry=next((n for n in ("main","main.main","_start","NimMainModule") if n in function_names),None)
+        actions.append(_action("rat query func",entry or "<entry>",["no-input-surface-imports"],
+                               "absence of an input surface calls for a compute-shape check before a PWN callsite probe",
+                               resolves=["whether the program takes any attacker-controlled input or is compute-only"],
+                               expected_evidence="structured-static",
+                               specificity="concrete" if entry else "bounded"))
     actions.sort(key=lambda a:(a["query"],a["target"],a["rule"])); next_actions=[]
     for action in actions:
         old=next((x for x in next_actions if (x["query"],x["target"])==(action["query"],action["target"])),None)
