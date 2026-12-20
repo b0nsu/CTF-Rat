@@ -197,6 +197,22 @@ def _elf_protections(readelf_h, readelf_l):
     # here; BIND_NOW would require .dynamic FLAGS parsing).
     facts.append({"kind":"elf.relro","value":any("GNU_RELRO" in ln for ln in readelf_l.splitlines()),"quality":"direct"})
     return facts
+def _elf_canary_fact(imports):
+    """Stack-canary protection fact, or None when we cannot say.
+
+    This is an *import-derived* signal only: the presence of the
+    `__stack_chk_fail` dynamic symbol means the toolchain emitted stack
+    protection for at least one function.  It does NOT prove the vulnerable
+    function in question is instrumented, so the fact is quality 'derived',
+    never 'direct'.  Absence of the import does not prove 'no canary' — a
+    statically linked or stripped-dynsym binary can have canaries with no
+    undefined symbol — so we return None (omit) rather than assert False
+    (F5).  Dynamic-symbol absence is reported separately as omitted coverage.
+    """
+    for name in imports or []:
+        if normalize_import(name) == "__stack_chk_fail":
+            return {"kind": "elf.canary", "value": True, "quality": "derived"}
+    return None
 def _phdr_flags(line):
     """Extract the flag column (e.g. 'RW', 'RWE', 'R E') from a `readelf -lW`
     program-header line.  Flags are single letters among R/W/E after the sizes."""
@@ -247,6 +263,9 @@ def profile(a):
         if is_elf:
             facts.extend(_elf_protections(readelf_h,readelf_l))
         imports=_elf_undefined_imports(readelf_s) if is_elf else []
+        if is_elf:
+            canary_fact=_elf_canary_fact(imports)
+            if canary_fact is not None: facts.append(canary_fact)
         strings=command(["strings","-n","4","--",a.binary],a.timeout).stdout.preview.decode(errors="replace")
         import_set=set(imports)
         for api in ("gets","strcpy","strcat","sprintf","memcpy","read","scanf"):
@@ -267,7 +286,18 @@ def profile(a):
     # re-parsing the path-prefixed `file` string.
     is_elf=any(f["kind"].startswith("elf.") for f in facts)
     coverage="elf-header+program-header+dynamic-symbols" if is_elf else "format-only; ELF protection facts skipped"
-    doc=envelope("rat-profile",a.binary,a,{"format":next((f["value"] for f in facts if f["kind"]=="format"),""),"fact_count":len(facts),"signal_count":len(signals),"route_count":len(routes),"coverage":coverage,"skipped_analyzers":[] if is_elf else ["elf-protections"]},arts,started=started)
+    # Be honest about what the protection scan could not determine.  A canary
+    # fact is only emitted when __stack_chk_fail is an undefined dynamic symbol;
+    # its absence is "unknown", not "no canary" (F5).  NX is likewise omitted
+    # when there is no GNU_STACK header.  Name these so the card / model do not
+    # read a missing key as a proven absence.
+    omitted=[]
+    if is_elf:
+        if not any(f["kind"]=="elf.canary" for f in facts):
+            omitted.append("elf.canary (no __stack_chk_fail dynamic import; canary unknown, not absent)")
+        if not any(f["kind"]=="elf.nx" for f in facts):
+            omitted.append("elf.nx (no GNU_STACK program header)")
+    doc=envelope("rat-profile",a.binary,a,{"format":next((f["value"] for f in facts if f["kind"]=="format"),""),"fact_count":len(facts),"signal_count":len(signals),"route_count":len(routes),"coverage":coverage,"coverage_omitted":omitted,"skipped_analyzers":[] if is_elf else ["elf-protections"]},arts,started=started)
     doc["tool_name"]="rat-profile"; doc["params_digest"]=keys["profile"] if keys else "unindexed"; doc["cache_state"]=cache_state
     doc["provenance"]["dependency_versions"]=dependencies
     # Register on miss AFTER the envelope exists so this run's invocation_id is
