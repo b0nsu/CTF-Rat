@@ -21,5 +21,5 @@
 
 ## 협업 규율
 
-- `STATE.jsonl`을 단일 사실원으로 사용한다. 가설은 가설로, 실패는 `state no`로 즉시 기록한다.
+- typed STATE(`.rat/events/STATE.v2.jsonl`)를 단일 사실원으로 사용한다(legacy `STATE.jsonl`은 inspection/import 전용). 가설은 가설로, 실패는 `state no`로 즉시 기록한다.
 - 자동 작업 인계나 외부 상호작용 위임은 하지 않는다. 막히면 공유물을 남기고 사람의 다음 지시를 기다린다.
