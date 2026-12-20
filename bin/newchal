@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 CTF_HOME="${CTF_HOME:-$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
 RATLIB_BIN="$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")" && pwd)"
-# newchal <name> <binary> [libc.so.6] [host:port] [--run run.json] [--artifact role=path]...
+# newchal <name> <binary> [libc.so.6] [host:port] [--run run.json] [--artifact role=path]... [--dockerfile PATH]
 set -euo pipefail
 # Portability: `readlink -f` is GNU-specific; fall back to a python resolver on macOS/BSD.
 resolve_path() { readlink -f -- "$1" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 if [ "$#" -lt 2 ]; then
-  echo "usage: newchal <name> <binary> [libc.so.6] [host:port] [--run run.json] [--artifact role=path]..." >&2
+  echo "usage: newchal <name> <binary> [libc.so.6] [host:port] [--run run.json] [--artifact role=path]... [--dockerfile PATH]" >&2
   exit 2
 fi
 CTF="$(resolve_path "$CTF_HOME")"; NAME="$1"; BIN="$2"; shift 2
-RUN_SOURCE=""; POSITIONAL=(); EXTRA_SPECS=()
+RUN_SOURCE=""; POSITIONAL=(); EXTRA_SPECS=(); DOCKERFILE_SRC=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --run)
@@ -19,6 +19,12 @@ while [ "$#" -gt 0 ]; do
     --artifact)
       [ "$#" -ge 2 ] || { echo "[newchal:err] --artifact requires role=path" >&2; exit 2; }
       EXTRA_SPECS+=("$2"); shift 2 ;;
+    --dockerfile)
+      # F9: explicit challenge Dockerfile from any directory. It lands at the
+      # reserved ./Dockerfile destination, so --artifact (which rejects that
+      # reserved basename) is not the path for it.
+      [ "$#" -ge 2 ] || { echo "[newchal:err] --dockerfile requires a path" >&2; exit 2; }
+      DOCKERFILE_SRC="$2"; shift 2 ;;
     --) shift; while [ "$#" -gt 0 ]; do POSITIONAL+=("$1"); shift; done ;;
     -*) echo "[newchal:err] unknown option: $1" >&2; exit 2 ;;
     *) POSITIONAL+=("$1"); shift ;;
@@ -82,6 +88,13 @@ if [ -n "$LIBC" ] && [ ! -f "$LIBC" ]; then
 fi
 if [ -n "$RUN_SOURCE" ] && [ ! -f "$RUN_SOURCE" ]; then
   echo "[newchal:err] run manifest not found: $RUN_SOURCE" >&2; exit 4
+fi
+DOCKERFILE_ABS=""
+if [ -n "$DOCKERFILE_SRC" ]; then
+  if [ ! -f "$DOCKERFILE_SRC" ] || [ -L "$DOCKERFILE_SRC" ]; then
+    echo "[newchal:err] dockerfile not found or is a symlink: $DOCKERFILE_SRC" >&2; exit 4
+  fi
+  DOCKERFILE_ABS="$(resolve_path "$DOCKERFILE_SRC")"
 fi
 HOST=""; PORT=0
 if [ -n "$REMOTE" ]; then
@@ -203,11 +216,17 @@ if [ -n "$LIBC_ABS" ]; then
 fi
 SRC_DIR="$(cd -- "$(dirname -- "$BIN_ABS")" && pwd)"
 DOCKER_SRC=""
-for cand in "$SRC_DIR/Dockerfile" "$SRC_DIR/../Dockerfile"; do
-  if [ -f "$cand" ]; then DOCKER_SRC="$cand"; break; fi
-done
+if [ -n "$DOCKERFILE_ABS" ]; then
+  # F9: an explicitly provided Dockerfile (from any directory) takes precedence
+  # over the adjacent-directory auto-copy.
+  DOCKER_SRC="$DOCKERFILE_ABS"
+else
+  for cand in "$SRC_DIR/Dockerfile" "$SRC_DIR/../Dockerfile"; do
+    if [ -f "$cand" ]; then DOCKER_SRC="$cand"; break; fi
+  done
+fi
 if [ -n "$DOCKER_SRC" ] && [ ! -f ./Dockerfile ]; then
-  cp "$DOCKER_SRC" ./Dockerfile 2>/dev/null || true
+  cp -- "$DOCKER_SRC" ./Dockerfile 2>/dev/null || true
 fi
 # pwninit: 매칭 ld fetch + patchelf. --no-template(중복 방지), timeout, 라이브 출력
 pwninit_status="not-run"; pwninit_rc=""

@@ -541,6 +541,61 @@ class NewchalTests(unittest.TestCase):
             self.assertEqual([item["role"] for item in materialized["inputs"]], ["binary"])
             self.assertTrue(os.path.isfile(os.path.join(temp, "solve", "safe_slug", "Dockerfile")))
 
+    def test_f9_explicit_dockerfile_from_other_directory_is_ingested(self):
+        # F9: a challenge Dockerfile in a directory other than the binary's can be
+        # ingested via --dockerfile (the reserved ./Dockerfile destination makes
+        # --artifact the wrong path for it).
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_home(temp)
+            binary = os.path.join(temp, "chall")
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
+            env_dir = os.path.join(temp, "deploy")
+            os.makedirs(env_dir)
+            dockerfile = os.path.join(env_dir, "Dockerfile")
+            with open(dockerfile, "w") as f: f.write("FROM ubuntu:22.04\n# explicit\n")
+            completed = subprocess.run(
+                [os.path.join(BIN, "newchal"), "dock_slug", binary,
+                 "--dockerfile", dockerfile],
+                env=dict(os.environ, CTF_HOME=temp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            ingested = os.path.join(temp, "solve", "dock_slug", "Dockerfile")
+            self.assertTrue(os.path.isfile(ingested))
+            with open(ingested) as f:
+                self.assertIn("# explicit", f.read())
+
+    def test_f9_missing_dockerfile_path_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_home(temp)
+            binary = os.path.join(temp, "chall")
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
+            completed = subprocess.run(
+                [os.path.join(BIN, "newchal"), "dock_missing", binary,
+                 "--dockerfile", os.path.join(temp, "nope")],
+                env=dict(os.environ, CTF_HOME=temp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 4)
+            self.assertIn("dockerfile not found", completed.stderr)
+
+    def test_f9_dockerfile_still_reserved_for_artifact_role(self):
+        # --artifact must still reject a file named Dockerfile (reserved dest);
+        # --dockerfile is the supported path, not a new --artifact collision.
+        with tempfile.TemporaryDirectory() as temp:
+            self.make_home(temp)
+            binary = os.path.join(temp, "chall")
+            with open(binary, "wb") as f: f.write(b"\x7fELFfixture")
+            other = os.path.join(temp, "elsewhere")
+            os.makedirs(other)
+            dockerfile = os.path.join(other, "Dockerfile")
+            with open(dockerfile, "w") as f: f.write("FROM scratch\n")
+            completed = subprocess.run(
+                [os.path.join(BIN, "newchal"), "dock_artifact", binary,
+                 "--artifact", "extra=" + dockerfile],
+                env=dict(os.environ, CTF_HOME=temp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("colliding artifact filename", completed.stderr)
+
     def test_relative_binary_path_is_resolved_before_chdir(self):
         # newchal absolutizes the binary path BEFORE `cd "$D"`. The pre-fix raw
         # `readlink -f` fallback left a relative path on macOS/BSD, so the
