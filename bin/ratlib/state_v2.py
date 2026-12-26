@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib, json, os, fcntl, re, sys, uuid
 from datetime import datetime, timezone
 from typing import Any
-from .artifact import get, metadata, put_bytes
+from .artifact import get, metadata, put_bytes, warn_if_misplaced_store
 from .schema import validate
 
 EVENT_SCHEMA="rat.state-event/v2"; TRANSITIONS={
@@ -746,6 +746,7 @@ class Stream:
   # view), not by trimming or skipping validation here, which would weaken the
   # integrity guarantee. If append latency ever becomes a real bottleneck, the
   # fix is an incremental/cached validation cursor, not a size cap on history.
+  warn_if_misplaced_store(self.root)
   os.makedirs(os.path.dirname(self.path),mode=0o700,exist_ok=True)
   with open(self.path,"a+",encoding="utf-8") as f:
    fcntl.flock(f,fcntl.LOCK_EX); f.seek(0); events=[]; sid=None; last_valid_offset=0

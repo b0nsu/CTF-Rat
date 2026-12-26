@@ -1,6 +1,6 @@
 """Immutable local SHA-256 object store used by challenge directories."""
 from __future__ import annotations
-import argparse, hashlib, json, os, re, shutil, tempfile
+import argparse, hashlib, json, os, re, shutil, sys, tempfile
 from datetime import datetime, timezone
 
 _DIGEST_RE = re.compile(rb"sha256:[0-9a-f]{64}")
@@ -9,11 +9,57 @@ _SCAN_CHUNK_BYTES = 1024 * 1024
 
 def digest_bytes(data: bytes) -> str: return "sha256:" + hashlib.sha256(data).hexdigest()
 def _root(path: str | None = None) -> str: return os.path.abspath(path or os.path.join(os.getcwd(), ".rat"))
+_scope_warned: set = set()
+def warn_if_misplaced_store(root: str) -> None:
+    """Warn (once) before CREATING a .rat store outside the active challenge dir.
+
+    The store root defaults to ``$CWD/.rat``, so running a tool from the repo
+    root or an unrelated directory while a challenge is locked scatters a fresh
+    ``.rat`` there instead of under ``solve/<active>/``.  This is advisory by
+    default; set ``RAT_STRICT_SCOPE=1`` to make it a hard error.  An already
+    existing store, or no active lock (selftests/CI), is never flagged.
+    """
+    try:
+        root=os.path.abspath(root)
+        if os.path.exists(root):
+            return  # established store: use it, don't second-guess the location
+        home=os.environ.get("CTF_HOME")
+        if not home:
+            return
+        try:
+            with open(os.path.join(home, "ACTIVE.json"), encoding="utf-8") as fh:
+                active=json.load(fh).get("chal")
+        except (OSError, ValueError):
+            return  # no active lock -> unconstrained (selftest, ingest, CI)
+        if not isinstance(active, str) or not active:
+            return
+        solve_real=os.path.realpath(os.path.join(home, "solve", active))
+        store_parent=os.path.realpath(os.path.dirname(root))
+        try:
+            inside=(store_parent == solve_real
+                    or os.path.commonpath([solve_real, store_parent]) == solve_real)
+        except ValueError:
+            inside=False
+        if inside:
+            return
+        message=("[rat:scope] creating a new .rat store at %s while challenge %r is "
+                 "active; expected it under solve/%s/. Run tools from the challenge "
+                 "directory to keep state together." % (root, active, active))
+        if os.environ.get("RAT_STRICT_SCOPE") == "1":
+            raise ValueError(message)
+        if root not in _scope_warned:
+            _scope_warned.add(root)
+            print(message, file=sys.stderr)
+    except ValueError:
+        raise
+    except Exception:
+        return  # never let the advisory guard break a real operation
 def _paths(root: str, digest: str):
     if not digest.startswith("sha256:") or len(digest) != 71: raise ValueError("invalid digest")
     h = digest[7:]; return (os.path.join(root,"objects","sha256",h[:2],h[2:]), os.path.join(root,"metadata","sha256",h[:2],h[2:]+".json"))
 def put_bytes(data: bytes, *, kind: str, media_type: str, logical_name: str, root: str | None = None, provenance: dict | None = None) -> dict:
     root=_root(root); digest=digest_bytes(data); obj, meta=_paths(root,digest)
+    warn_if_misplaced_store(root)
     os.makedirs(os.path.dirname(obj),mode=0o700,exist_ok=True); os.makedirs(os.path.dirname(meta),mode=0o700,exist_ok=True)
     if os.path.exists(obj):
         with open(obj,"rb") as f: old=f.read()
