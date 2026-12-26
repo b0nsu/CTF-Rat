@@ -67,7 +67,7 @@ Heap/tcache primitive 는 추가로 아래를 증명해야 한다.
 `pwn-control-state`는 register snapshot, `pwn-memory-control`은 marker 일치만 기록한다.
 `pwn-control-target`은 일반 word 일치만 확인하므로 `pwn.memory-word`로 기록하고
 `control_relation_proven:false`를 반환한다. 이 관찰은 `control-flow/v2`의 control-target 슬롯을 채우지 못한다.
-`pwn-control-transfer`는 같은 breakpoint에서 서로 다른 stdin 파일로 두 번 실행한다. 각 실행에서
+`pwn-control-transfer`는 같은 breakpoint에서 서로 다른 stdin 입력으로 실행한다(verifier는 `bin/ratlib/contracts.py` 계약대로 breakpoint에서 세 번 정지해야 한다). 각 실행에서
 간접 `call`/`jmp` 명령, 명령 직전의 target register와 PC, 한 명령 `si` 이후 PC를 측정한다.
 두 target이 다르고 각 target이 직후 PC와 같아야 `pwn.control-target` 관찰을 기록한다.
 세 proof slot의 첫 입력 digest와 breakpoint가 일치해야 PASS가 된다. 이 관계는 입력이

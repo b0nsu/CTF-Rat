@@ -129,4 +129,55 @@ class RouterV2(unittest.TestCase):
         self.assertFalse(any(action["query"] == "rat query pwn" for action in pe["next"]))
         self.assertTrue(any(action["query"].endswith("qiling_trace.py") for action in pe["next"]))
 
+    def test_f8_compute_only_imports_do_not_make_pwn_the_sole_recommendation(self):
+        # F8: allocator/overflow imports with NO input surface must not let an
+        # import-only PWN probe become the lone decision; a competing compute-shape
+        # discriminator makes the decision null.
+        doc=route(profile={"imports":["malloc","free","memcpy"]},
+                  revq={"functions":[{"name":"main","addr":0x401000}],
+                        "imports":["malloc","free","memcpy"]},
+                  binary_digest="sha256:"+"a"*64)
+        validate(doc,"rat.route-result/v2")
+        self.assertIsNone(doc["decision"])
+        self.assertIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
+        self.assertIn("compute-only",doc["leads"])
+        queries={a["query"] for a in doc["next"]}
+        self.assertIn("rat query pwn",queries)   # the PWN lead is preserved, not deleted
+        self.assertIn("rat query func",queries)  # a competing compute-shape probe exists
+
+    def test_f8_input_surface_import_keeps_pwn_recommendation(self):
+        # A real input import (read) means not compute-only: the PWN probe can
+        # still be the recommendation and no compute-only lead is added.
+        doc=route(profile={"imports":["malloc","free","read"]},
+                  revq={"functions":[{"name":"main","addr":0x401000}],
+                        "imports":["malloc","free","read"]},
+                  binary_digest="sha256:"+"b"*64)
+        self.assertIsNotNone(doc["decision"])
+        self.assertEqual(doc["decision"]["action"],"rat query pwn")
+        self.assertNotIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
+
+    def test_f8_strong_overflow_sink_is_an_input_surface_not_compute_only(self):
+        # Review follow-up: a STRONG overflow sink (strcpy on argv/env) is itself
+        # an attacker-reachable input path. It must NOT be classified compute-only
+        # (that would discard a real stack-overflow PWN surface).
+        doc=route(profile={"imports":["strcpy","printf"]},
+                  revq={"functions":[{"name":"main","addr":0x401000}],
+                        "imports":["strcpy","printf"]},
+                  binary_digest="sha256:"+"d"*64)
+        self.assertNotIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
+        self.assertIsNotNone(doc["decision"])
+        self.assertEqual(doc["decision"]["action"],"rat query pwn")
+
+    def test_f8_discriminator_absent_when_another_rev_lead_competes(self):
+        # compute-only but a checker lead already competes: keep the checker
+        # recommendation and do not inject the compute-only discriminator.
+        doc=route(profile={"imports":["memcpy"]},
+                  revq={"functions":[{"name":"main","addr":0x401000}],
+                        "imports":["memcpy"],
+                        "strings":[{"val":"Enter the password:"},{"val":"Wrong!"}]},
+                  binary_digest="sha256:"+"c"*64)
+        self.assertNotIn("compute-only-candidate",doc["dimensions"]["program_shapes"])
+        self.assertIsNotNone(doc["decision"])
+        self.assertEqual(doc["decision"]["action"],"rat query func")
+
 if __name__ == "__main__": unittest.main()
