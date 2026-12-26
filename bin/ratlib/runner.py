@@ -47,6 +47,7 @@ class RunResult:
     signal: Optional[int]
     resource_limited: bool
     tool_version: Optional[str]
+    output_limited: bool = False
 
 
 class RunnerPolicyError(RuntimeError):
@@ -62,15 +63,17 @@ class _Capture:
         self._spool_dir, self._label, self._spool_threshold = spool_dir, label, spool_threshold_bytes
         self._pending = bytearray() if spool_dir else None
 
-    def add(self, data: bytes) -> None:
+    def add(self, data: bytes, keep_limit: Optional[int] = None) -> None:
         before = self.total
         self.total += len(data)
-        if len(self.preview) < self.preview_bytes:
-            self.preview.extend(data[: self.preview_bytes - len(self.preview)])
         allowed = max(self.max_bytes - before, 0)
+        if keep_limit is not None:
+            allowed = min(allowed, max(keep_limit, 0))
         if len(data) > allowed:
             self.truncated = True
         kept = data[:allowed]
+        if len(self.preview) < self.preview_bytes:
+            self.preview.extend(kept[: self.preview_bytes - len(self.preview)])
         if self._pending is not None and self._file is None:
             self._pending.extend(kept)
             if before + len(kept) > self._spool_threshold:
@@ -85,6 +88,19 @@ class _Capture:
         if self._file:
             self._file.flush(); os.fsync(self._file.fileno()); self._file.close()
         return CapturedStream(bytes(self.preview), self.total, self.truncated, self.path)
+
+
+class _SharedCaptureBudget:
+    """Thread-safe combined stdout/stderr cap used by controller-owned runs."""
+    def __init__(self, max_bytes: int):
+        self.max_bytes=max_bytes; self.total=0; self.exceeded=threading.Event(); self._lock=threading.Lock()
+
+    def observe(self, count: int) -> int:
+        with self._lock:
+            available=max(self.max_bytes-self.total,0)
+            kept=min(count,available); self.total+=count
+            if self.total>self.max_bytes: self.exceeded.set()
+            return kept
 
 
 def _user_process_count() -> int:
@@ -139,10 +155,10 @@ def _limit_preexec(limits: ResourceLimits, existing_processes: int):
     return apply_limits
 
 
-def _reader(pipe, capture: _Capture) -> None:
+def _reader(pipe, capture: _Capture, shared_budget: Optional[_SharedCaptureBudget] = None) -> None:
     try:
         while data := pipe.read(64 * 1024):
-            capture.add(data)
+            capture.add(data,shared_budget.observe(len(data)) if shared_budget else None)
     finally:
         pipe.close()
 
@@ -235,7 +251,7 @@ def run(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping
         cancel_event: Optional[threading.Event] = None,
         tool_version: Optional[str] = None,
         input_bytes: Optional[bytes] = None,
-        stderr_mode: str = "pipe") -> RunResult:
+        stderr_mode: str = "pipe", terminate_on_output_limit: bool = False) -> RunResult:
     """Run argv-only child in a new process group with bounded resources.
 
     This helper has no OS network sandbox. ``network='none'`` therefore fails
@@ -275,20 +291,25 @@ def run(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping
         return RunResult(list(argv), EXIT_DEPENDENCY, EXIT_DEPENDENCY, False, False, elapsed,
                          out.close(), err.close(), network, None, False, tool_version)
     assert proc.stdout is not None
-    readers = [threading.Thread(target=_reader, args=(proc.stdout, out), daemon=True)]
+    shared_budget=_SharedCaptureBudget(max_output_bytes) if terminate_on_output_limit else None
+    readers = [threading.Thread(target=_reader, args=(proc.stdout, out, shared_budget), daemon=True)]
     if stderr_mode == "pipe":
         assert proc.stderr is not None
-        readers.append(threading.Thread(target=_reader, args=(proc.stderr, err), daemon=True))
+        readers.append(threading.Thread(target=_reader, args=(proc.stderr, err, shared_budget), daemon=True))
     for thread in readers: thread.start()
     writer = None
     if input_bytes is not None:
         assert proc.stdin is not None
         writer = threading.Thread(target=_writer, args=(proc.stdin, input_bytes), daemon=True)
         writer.start()
-    timed_out, cancelled = False, False
+    timed_out, cancelled, output_limited = False, False, False
     deadline = started + timeout_seconds
     try:
         while proc.poll() is None:
+            if shared_budget is not None and shared_budget.exceeded.is_set():
+                output_limited = True
+                _terminate_group(proc, grace_seconds)
+                break
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 _terminate_group(proc, grace_seconds)
@@ -303,11 +324,12 @@ def run(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping
         if writer is not None:
             writer.join(timeout=5)
         for thread in readers: thread.join(timeout=5)
+    if shared_budget is not None and shared_budget.exceeded.is_set(): output_limited=True
     elapsed = int((time.monotonic() - started) * 1000)
     returncode = proc.returncode if proc.returncode is not None else EXIT_INTERNAL
     termination_signal = abs(returncode) if returncode < 0 else None
     resource_limited = termination_signal == getattr(signal, "SIGXCPU", 24)
-    if timed_out:
+    if timed_out or output_limited:
         exit_code = EXIT_TIMEOUT
     elif cancelled:
         exit_code = EXIT_CANCELLED
@@ -319,4 +341,4 @@ def run(argv: Sequence[str], *, cwd: Optional[str] = None, env: Optional[Mapping
         exit_code = returncode
     return RunResult(list(argv), returncode, exit_code, timed_out, cancelled,
                      elapsed, out.close(), err.close(), network, termination_signal,
-                     resource_limited, tool_version)
+                     resource_limited, tool_version, output_limited)

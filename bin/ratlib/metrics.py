@@ -466,8 +466,27 @@ def aggregate(docs, *, guard_started_at=None, primitive_pass_at=None,
     revq_runs = tool_name_counts.get("revq", 0)
     decomp_invocations = tool_name_counts.get("decomp", 0)
     route_metrics = route_metrics or {}
+    # F6: tool_calls / revq_runs / decomp_invocations / duplicate_tool_calls are
+    # counted only from tool-result envelopes in the artifact store. Tools that
+    # bookkeep to STATE without an envelope (route/brief/query) and native/manual
+    # work are outside this scope, so a 0 here means "no envelope observed", NOT
+    # "no call happened". Name the scope and coverage so a baseline reader does
+    # not conflate the two (same contract as benchmark_envelope_observations).
+    observability = {
+        "scope": "tool-result-envelopes-only",
+        "envelope_count": len(docs),
+        "coverage": "observed" if docs else "none",
+        "envelope_scoped_fields": [
+            "tool_calls", "revq_runs", "decomp_invocations",
+            "duplicate_tool_calls", "cache_requests", "cache_hits",
+            "cache_misses", "cache_unusable_hits",
+        ],
+        "note": ("counts cover only envelope-emitting CTF-Rat tools; 0 with "
+                 "coverage=none is unobserved, not proven absent"),
+    }
     return {
         "schema": "rat.session-metrics/v1",
+        "observability": observability,
         "tool_calls": len(docs),
         "result_class_counts": result_class_counts,
         "duplicate_tool_calls": duplicate,
@@ -499,6 +518,8 @@ def main(argv=None):
     ap.add_argument("--state-dir", help="directory containing .rat/events/STATE.v2.jsonl (legacy STATE.jsonl fallback; default: cwd)")
     ap.add_argument("--ctf-home", help="repo root for ACTIVE.json lookup (default: $CTF_HOME)")
     ap.add_argument("--chal", help="expected active challenge name for guard-begin lookup")
+    ap.add_argument("--execve-trace", help="observer-captured execve trace for process-level "
+                    "tool-call metrics (kept separate from envelope-scoped counts)")
     ns = ap.parse_args(argv)
     root = os.path.abspath(ns.root or os.path.join(os.getcwd(), ".rat"))
     state_dir = os.path.abspath(ns.state_dir or os.getcwd())
@@ -512,6 +533,16 @@ def main(argv=None):
         index_backend_counts=index_backends(root),
         route_metrics=route_assessment_metrics(state_dir),
     )
+    # F6: optionally surface process-level tool-call metrics from an observer
+    # execve trace. These are a DIFFERENT observation scope than the envelope
+    # counts and are emitted under a separate key — never merged into the
+    # envelope-scoped run-wide fields.
+    if ns.execve_trace:
+        process = process_trace_metrics(ns.execve_trace, ctf_home, state_dir)
+        metrics["process_trace"] = (
+            dict(process, scope="process-execve-trace") if process is not None
+            else {"scope": "process-execve-trace", "coverage": "none",
+                  "note": "execve trace unreadable or absent"})
     print(json.dumps(metrics, sort_keys=True, ensure_ascii=False))
     return 0
 

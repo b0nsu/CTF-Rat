@@ -684,8 +684,7 @@ class Stream:
    if not isinstance(payload.get("last_byte_offset"),int): raise ValueError("migration completion requires byte offset")
    if not isinstance(payload.get("malformed_lines",[]),list): raise ValueError("migration completion requires malformed_lines")
   elif typ=="checkpoint.created":
-   if payload.get("schema")!="rat.checkpoint/v1" or not isinstance(payload.get("checkpoint_id"),str):
-    raise ValueError("checkpoint requires rat.checkpoint/v1 payload")
+   validate(payload,"rat.checkpoint/v1")
   elif typ=="governor.checked":
    if not isinstance(payload.get("action"),str) or not payload["action"]: raise ValueError("governor.checked requires action")
    if not isinstance(payload.get("novel"),bool): raise ValueError("governor.checked requires novel bool")
@@ -710,11 +709,31 @@ class Stream:
     if not isinstance(payload.get("phase"),str) or not payload["phase"] or not isinstance(payload.get("terminal"),bool):
      raise ValueError("phase.exited requires phase and terminal bool")
    elif typ in {"task.started","task.finished","task.cancelled","task.staled","task.output_quarantined"}:
-    if (payload.get("schema")!="rat.task-event/v1" or not isinstance(payload.get("task_id"),str) or not payload["task_id"]
+    if (payload.get("schema") not in {"rat.task-event/v1","rat.task-event/v2"} or not isinstance(payload.get("task_id"),str) or not payload["task_id"]
         or not isinstance(payload.get("phase"),str) or not payload["phase"]
         or not isinstance(payload.get("role"),str) or not payload["role"]
         or not isinstance(payload.get("status"),str) or not payload["status"]):
-     raise ValueError("%s requires a rat.task-event/v1 payload with task_id/phase/role/status" % typ)
+     raise ValueError("%s requires a rat.task-event payload with task_id/phase/role/status" % typ)
+    # Historical v1 task records predate the controller ledger.  When a writer
+    # advertises the ledger, validate its authority fields on local append and
+    # peer replay instead of trusting a merely schema-shaped task payload.
+    if payload.get("schema")=="rat.task-event/v2" or "attempts" in payload or "terminal" in payload:
+     attempts=payload.get("attempts")
+     if not isinstance(attempts,list) or not attempts: raise ValueError("task controller ledger requires attempts")
+     for number,attempt in enumerate(attempts,1):
+      if (not isinstance(attempt,dict) or attempt.get("number")!=number
+          or not isinstance(attempt.get("started_monotonic_ns"),int)
+          or not isinstance(attempt.get("deadline_monotonic_ns"),int)
+          or attempt["deadline_monotonic_ns"]<=attempt["started_monotonic_ns"]
+          or not isinstance(attempt.get("tool_calls"),int) or attempt["tool_calls"]<0
+          or not isinstance(attempt.get("captured_bytes"),int) or attempt["captured_bytes"]<0):
+       raise ValueError("task controller attempt ledger is invalid")
+     terminal=payload.get("terminal")
+     if typ=="task.started" and terminal is not None: raise ValueError("started task cannot be terminal")
+     if typ in {"task.finished","task.cancelled"}:
+      if (not isinstance(terminal,dict) or not isinstance(terminal.get("terminal_id"),str)
+          or terminal.get("status")!=payload.get("status")):
+       raise ValueError("terminal task event requires one matching terminal record")
    elif typ=="task.late_output":
     if not isinstance(payload.get("task_id"),str) or not payload["task_id"] or not _is_digest(payload.get("artifact")):
      raise ValueError("task.late_output requires task_id and artifact digest")
@@ -804,11 +823,18 @@ class Stream:
   return events
  def view(self, until=None):
   return self._materialize(self.read(),until=until)
- def checkpoint(self, *, phase, task_id, role, reason, max_bytes=32768, lineage_id=None):
-  events=self.read(); cur=cursor(events[-1]) if events else {"stream_id":"", "seq":0}; view=self.view()
+ def _checkpoint_snapshot(self, events):
+  """Return the context snapshot and materialized view for exactly *events*."""
+  cur=cursor(events[-1]) if events else {"stream_id":"", "seq":0}
+  view=self._materialize(events)
   active={k:sorted(v) for k,v in view.items() if isinstance(v,dict)}
-  small={"cursor":cur, "active":active,
-         "events":[{"seq":e["seq"], "type":e["type"], "payload":e["payload"]} for e in events[-100:]]}
+  snapshot={"cursor":cur,"active":active,
+            "events":[{"seq":e["seq"],"type":e["type"],"payload":e["payload"]}
+                      for e in events[-100:]]}
+  return snapshot,view
+ def checkpoint(self, *, phase, task_id, role, reason, max_bytes=32768, lineage_id=None, phase_attempt_id=None):
+  events=self.read(); small,view=self._checkpoint_snapshot(events)
+  cur=small["cursor"]; active=small["active"]
   raw=json.dumps(small,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
   overflow=None
   if len(raw)>max_bytes:
@@ -820,8 +846,9 @@ class Stream:
    with open(os.path.join(os.path.dirname(self.root),"run.json"),encoding="utf-8") as f:
     run_id=json.load(f)["run_id"]
   except (OSError,ValueError,KeyError): run_id="local"
-  cp={"schema":"rat.checkpoint/v1","checkpoint_id":_id("checkpoint"),"run_id":run_id,"created_at":now(),"reason":reason,"phase":phase,"task_id":task_id,"role":role,"lineage_id":lineage_id,"event_cursor":cur,"active":active,"invalidation_cursor":cur,"context_artifact":context["digest"],"budgets":{},"status":"handoff","verified_findings":[i for i,x in view["findings"].items() if x.get("state") in ("confirmed","verified")],"supported_hypotheses":list(view["hypotheses"]),"ruled_out":list(view["ruled_out"]),"unresolved_unknowns":list(view["unknowns"]),"next_probes":view["next_probes"],"supersedes":previous[-1] if previous else None}
+  cp={"schema":"rat.checkpoint/v1","checkpoint_id":_id("checkpoint"),"run_id":run_id,"created_at":now(),"reason":reason,"phase":phase,"task_id":task_id,"role":role,"lineage_id":lineage_id,"phase_attempt_id":phase_attempt_id,"event_cursor":cur,"active":active,"invalidation_cursor":cur,"context_artifact":context["digest"],"budgets":{},"status":"handoff","verified_findings":[i for i,x in view["findings"].items() if x.get("state") in ("confirmed","verified")],"supported_hypotheses":list(view["hypotheses"]),"ruled_out":list(view["ruled_out"]),"unresolved_unknowns":list(view["unknowns"]),"next_probes":view["next_probes"],"supersedes":previous[-1] if previous else None}
   if overflow: cp["overflow_artifact"]=overflow["digest"]
+  validate(cp,"rat.checkpoint/v1")
   d=os.path.join(self.root,"checkpoints"); os.makedirs(d,exist_ok=True)
   with open(os.path.join(d,cp["checkpoint_id"]+".json"),"w",encoding="utf-8") as f: json.dump(cp,f,sort_keys=True); f.write("\n")
   self.append("checkpoint.created",cp,task_id=task_id); return cp

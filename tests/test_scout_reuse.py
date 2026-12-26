@@ -18,10 +18,10 @@ from ratlib.state_v2 import Stream
 from tests.direct_evidence_helper import direct_evidence_envelope
 
 
-def contract(role="static-scout", objective="inspect"):
+def contract(role="static-scout", objective="inspect", allowed=()):
     return {"schema": "rat.role-contract/v1", "role": role,
             "phase": "solve-P1" if role.endswith("scout") else "solve-P2",
-            "objective": objective, "allowed_inputs": [],
+            "objective": objective, "allowed_inputs": list(allowed),
             "required_outputs": ["analysis"], "forbidden_actions": [],
             "state_write_scope": [],
             "capabilities": {"network_write": False, "repository_write": False,
@@ -38,6 +38,10 @@ class ScoutReuse(unittest.TestCase):
         finish_phase(self.root, "solve-P0")
         self.cp = enter(self.root, "solve-P1")["checkpoint_id"]
         self.stream = Stream(self.root)
+        self.target = put_bytes(b"target", kind="task-input", media_type="text/plain",
+                                logical_name="target", root=self.stream.root)["digest"]
+        self.other = put_bytes(b"other", kind="task-input", media_type="text/plain",
+                               logical_name="other", root=self.stream.root)["digest"]
         evidence = direct_evidence_envelope(root=self.stream.root, producer="gdbq",
                                             measurement=b"e0", summary="e0")
         self.stream.append("observation.recorded", {
@@ -46,9 +50,9 @@ class ScoutReuse(unittest.TestCase):
             "validity": {"state": "active"},
             "evidence": [evidence],
         })
-        self.contract = contract()
+        self.contract = contract(allowed=[self.target, self.other])
         self.task = start_task(self.root, self.contract, checkpoint_id=self.cp,
-                               inputs=["target"], dependencies=["e0"])
+                               inputs=[self.target], dependencies=["e0"])
         self.artifact = put_bytes(b"bounded-scout-result", kind="scout-summary",
                                   media_type="text/plain", logical_name="scout.txt",
                                   root=self.stream.root)["digest"]
@@ -58,7 +62,7 @@ class ScoutReuse(unittest.TestCase):
         finish_task(self.root, self.task["task_id"], "completed", self.output)
 
     def lookup(self, **updates):
-        options = {"checkpoint_id": self.cp, "inputs": ["target"],
+        options = {"checkpoint_id": self.cp, "inputs": [self.target],
                    "dependencies": ["e0"]}
         options.update(updates)
         return reusable_scout_result(self.root, self.contract, **options)
@@ -72,12 +76,12 @@ class ScoutReuse(unittest.TestCase):
         self.assertEqual(len(self.stream.read()), events_before)
 
     def test_no_reuse_for_other_inputs_checkpoint_or_contract(self):
-        self.assertIsNone(self.lookup(inputs=["other"]))
+        self.assertIsNone(self.lookup(inputs=[self.other]))
         self.assertIsNone(self.lookup(dependencies=[]))
         self.assertIsNone(self.lookup(checkpoint_id="unknown"))
         self.assertIsNone(reusable_scout_result(
-            self.root, contract(objective="new hypothesis"),
-            checkpoint_id=self.cp, inputs=["target"], dependencies=["e0"]))
+            self.root, contract(objective="new hypothesis", allowed=[self.target]),
+            checkpoint_id=self.cp, inputs=[self.target], dependencies=["e0"]))
 
     def test_invalidated_self_evidence_rejects_reuse(self):
         invalidate(self.root, ["e0"], "counterexample")
@@ -98,12 +102,12 @@ class ScoutReuse(unittest.TestCase):
             "validity": {"state": "active"}, "evidence": [evidence],
         })
         task = start_task(self.root, self.contract, checkpoint_id=self.cp,
-                          inputs=["other"], dependencies=["input-evidence"])
+                          inputs=[self.other], dependencies=["input-evidence"])
         output = dict(self.output, task_id=task["task_id"])
         finish_task(self.root, task["task_id"], "completed", output)
-        self.assertIsNotNone(self.lookup(inputs=["other"], dependencies=["input-evidence"]))
+        self.assertIsNotNone(self.lookup(inputs=[self.other], dependencies=["input-evidence"]))
         invalidate(self.root, ["input-evidence"], "input premise refuted")
-        self.assertIsNone(self.lookup(inputs=["other"], dependencies=["input-evidence"]))
+        self.assertIsNone(self.lookup(inputs=[self.other], dependencies=["input-evidence"]))
 
     def test_rat_task_is_directly_executable(self):
         process = subprocess.run([os.path.join(ROOT, "bin", "rat-task"), "--help"],
@@ -112,8 +116,8 @@ class ScoutReuse(unittest.TestCase):
 
     def test_non_scout_role_cannot_reuse(self):
         with self.assertRaises(GateError):
-            reusable_scout_result(self.root, contract("hypothesis"),
-                                  checkpoint_id=self.cp, inputs=["target"],
+            reusable_scout_result(self.root, contract("hypothesis", allowed=[self.target]),
+                                  checkpoint_id=self.cp, inputs=[self.target],
                                   dependencies=["e0"])
 
     def test_rat_task_reuse_exposes_read_only_lookup(self):
@@ -122,12 +126,12 @@ class ScoutReuse(unittest.TestCase):
             json.dump(self.contract, file)
         cmd = [sys.executable, os.path.join(ROOT, "bin", "rat-task"),
                "--root", self.root, "reuse", "--contract", contract_path,
-               "--checkpoint", self.cp, "--input", "target", "--depends", "e0"]
+               "--checkpoint", self.cp, "--input", self.target, "--depends", "e0"]
         process = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(json.loads(process.stdout)["task_id"], self.task["task_id"])
-        process = subprocess.run(cmd[:-2] + ["--input", "different"],
-                                 capture_output=True, text=True)
+        different=list(cmd); different[different.index(self.target)]=self.other
+        process = subprocess.run(different, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertIsNone(json.loads(process.stdout))
 

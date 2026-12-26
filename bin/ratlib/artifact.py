@@ -4,10 +4,36 @@ import argparse, hashlib, json, os, re, shutil, sys, tempfile
 from datetime import datetime, timezone
 
 _DIGEST_RE = re.compile(rb"sha256:[0-9a-f]{64}")
+_CANONICAL_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _DIGEST_TOKEN_BYTES = len(b"sha256:") + 64
 _SCAN_CHUNK_BYTES = 1024 * 1024
 
 def digest_bytes(data: bytes) -> str: return "sha256:" + hashlib.sha256(data).hexdigest()
+def is_digest(value: object) -> bool:
+    """Return whether *value* is a canonical content-addressed object ID."""
+    return isinstance(value, str) and _CANONICAL_DIGEST_RE.fullmatch(value) is not None
+
+def require_inputs(inputs, *, allowed, root: str | None = None) -> list[str]:
+    """Validate an artifact-only role boundary and re-hash every input.
+
+    This is shared by task creation and the broker so those two authorization
+    boundaries cannot drift to different digest or integrity rules.
+    """
+    values=list(inputs)
+    permitted=list(allowed)
+    if any(not is_digest(value) for value in values):
+        raise ValueError("artifact inputs must be canonical sha256 digests")
+    if any(not is_digest(value) for value in permitted):
+        raise ValueError("artifact allowlist must contain canonical sha256 digests")
+    permitted_set=set(permitted)
+    if any(value not in permitted_set for value in values):
+        raise ValueError("artifact input is outside the role allowlist")
+    try:
+        for digest in values:
+            get(digest,root=root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("artifact input is missing or corrupt") from exc
+    return values
 def _root(path: str | None = None) -> str: return os.path.abspath(path or os.path.join(os.getcwd(), ".rat"))
 _scope_warned: set = set()
 def warn_if_misplaced_store(root: str) -> None:

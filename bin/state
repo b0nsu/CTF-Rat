@@ -5,6 +5,7 @@ from ratlib.runner import run
 from ratlib.state_v2 import Stream, migrate_v1, revise_finding, revise_primitive, consume_primitive, cursor as event_cursor, trusted_offset_inputs, project_trusted_offsets, FAILURE_CLASSES
 from ratlib.compact import budget_compact, bounded_delta_bytes
 from ratlib.schema import validate, ValidationError
+from ratlib.checkpoint import CheckpointError, load_checkpoint
 STATE = "STATE.jsonl"
 CTF_HOME = os.environ.get("CTF_HOME", os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")))
 SCHEMAS_DIR = os.path.join(CTF_HOME, "schemas")
@@ -310,9 +311,10 @@ def main():
             print(json.dumps(stream_for(fpath).checkpoint(phase=ns.phase,task_id=ns.task,role=ns.role,reason=ns.reason)))
             return
         if a[1] in ("show","materialize") and len(a)==3:
-            path=os.path.join(os.path.dirname(fpath or state_file()),".rat","checkpoints",a[2]+".json")
-            try: print(open(path,encoding="utf-8").read(),end="")
-            except OSError as e: print("[state:err] %s"%e,file=sys.stderr); raise SystemExit(2)
+            try:
+                checkpoint=load_checkpoint(challenge_root(fpath),a[2])
+                print(json.dumps(checkpoint,sort_keys=True))
+            except (CheckpointError,OSError,ValueError) as e: print("[state:err] %s"%e,file=sys.stderr); raise SystemExit(2)
             return
     if a[0] in ("show", "s"):
         legacy="--legacy" in a[1:]
