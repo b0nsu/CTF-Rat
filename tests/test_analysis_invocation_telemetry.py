@@ -42,7 +42,10 @@ class AnalysisInvocationTelemetryTests(unittest.TestCase):
             output = "hello\nworld\n"
         else:
             self.fail("unexpected command: %r" % (argv,))
-        return type("Result", (), {"stdout": type("Stream", (), {"preview": output.encode()})()})()
+        # exit_code mirrors the real RunResult contract (a successful tool run);
+        # the profile producer reads it to tell a performed scan from a failed one.
+        return type("Result", (), {"exit_code": 0,
+                                   "stdout": type("Stream", (), {"preview": output.encode()})()})()
 
     def _run_profiles(self, binary, root, *extra_args):
         deps = {

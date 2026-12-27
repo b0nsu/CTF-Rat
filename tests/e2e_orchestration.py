@@ -11,7 +11,8 @@ from ratlib.state_v2 import Stream, revise_primitive
 from ratlib.analysis import VERIFY_BUILD_DIGEST
 from tests.direct_evidence_helper import direct_evidence_envelope, CANONICAL_SUBJECT, CANONICAL_ENVIRONMENT
 D="sha256:"+"a"*64
-def contract(role, phase): return {"schema":"rat.role-contract/v1","role":role,"phase":phase,"objective":"probe","allowed_inputs":[],"required_outputs":[],"forbidden_actions":[],"state_write_scope":[],"capabilities":{"network_write":False,"repository_write":False,"evidence_promote":False},"budgets":dict(DEFAULT_BUDGET),"stop_conditions":["budget"]}
+def contract(role, phase, allowed=()): return {"schema":"rat.role-contract/v1","role":role,"phase":phase,"objective":"probe","allowed_inputs":list(allowed),"required_outputs":[],"forbidden_actions":[],"state_write_scope":[],"capabilities":{"network_write":False,"repository_write":False,"evidence_promote":False},"budgets":dict(DEFAULT_BUDGET),"stop_conditions":["budget"]}
+def task_input(root, label): return put_bytes(label.encode(),kind="task-input",media_type="text/plain",logical_name=label,root=os.path.join(root,".rat"))["digest"]
 def output(t): return {"schema":"rat.task-output/v1","task_id":t["task_id"],"status":"completed","outputs":{},"evidence_ids":["obs"]}
 def observation(stream, oid):
  digest=direct_evidence_envelope(root=stream.root,producer="gdbq",measurement=b"measurement:"+oid.encode(),summary=oid)
@@ -37,11 +38,11 @@ def verified_pipeline(d, verdict):
 p=argparse.ArgumentParser(); p.add_argument("--scenario",choices=["converge","invalidate-cancel","verified-only-exploit","skeptic-refute"],required=True); a=p.parse_args()
 with tempfile.TemporaryDirectory() as d:
  if a.scenario=="converge":
-  cp=p2(d); bs=[{"hypothesis_id":"h1","objective":"one","falsification":"no-one","evidence_ids":["o1"]},{"hypothesis_id":"h2","objective":"two","falsification":"no-two","evidence_ids":["o2"]}]; plan_fanout(d,bs,{"uncertainty_set":["h1","h2"],"evidence_ids":["o1","o2"]},{"remaining":80,"per_branch":20,"converge":20}); ts=[start_task(d,contract("hypothesis","solve-P2"),checkpoint_id=cp["checkpoint_id"],inputs=[x],dependencies=["o"+str(i+1)]) for i,x in enumerate(("one","two"))]
+  cp=p2(d); bs=[{"hypothesis_id":"h1","objective":"one","falsification":"no-one","evidence_ids":["o1"]},{"hypothesis_id":"h2","objective":"two","falsification":"no-two","evidence_ids":["o2"]}]; plan_fanout(d,bs,{"uncertainty_set":["h1","h2"],"evidence_ids":["o1","o2"]},{"remaining":80,"per_branch":20,"converge":20}); inputs=[task_input(d,x) for x in ("one","two")]; ts=[start_task(d,contract("hypothesis","solve-P2",[x]),checkpoint_id=cp["checkpoint_id"],inputs=[x],dependencies=["o"+str(i+1)]) for i,x in enumerate(inputs)]
   for t in ts: finish_task(d,t["task_id"],"completed",output(t))
   assert converge(d,["h1"],["h2"],[],[{"evidence_ids":["o1"]}])["retained"]==["h1"]
  elif a.scenario=="invalidate-cancel":
-  cp=p2(d); child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"],start_new_session=True); t=start_task(d,contract("hypothesis","solve-P2"),checkpoint_id=cp["checkpoint_id"],inputs=["one"],dependencies=["o1"],child_pid=child.pid); assert invalidate(d,["o1"],"refuted")["cancelled"]==[t["task_id"]]
+  cp=p2(d); input_digest=task_input(d,"one"); child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"],start_new_session=True); t=start_task(d,contract("hypothesis","solve-P2",[input_digest]),checkpoint_id=cp["checkpoint_id"],inputs=[input_digest],dependencies=["o1"],child_pid=child.pid); assert invalidate(d,["o1"],"refuted")["cancelled"]==[t["task_id"]]
   child.wait(timeout=3); assert child.poll() is not None
  elif a.scenario=="verified-only-exploit":
   p2(d); finish_phase(d,"solve-P2"); enter(d,"solve-P3"); primitive(d); finish_phase(d,"solve-P3"); cp=enter(d,"solve-P4")

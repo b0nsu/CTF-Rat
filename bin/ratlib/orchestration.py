@@ -9,7 +9,8 @@ import contextlib, fcntl, functools, json, os, signal, threading, time, uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from .artifact import get, put_bytes
+from .artifact import get, is_digest, put_bytes, require_inputs
+from .checkpoint import CheckpointError, load_checkpoint
 from .state_v2 import Stream, trusted_producer_for_build
 
 PHASES = tuple("solve-P%d" % n for n in range(6))
@@ -31,6 +32,14 @@ class GateError(ValueError): pass
 def _now(): return datetime.now(timezone.utc).isoformat()
 def _id(prefix): return "%s_%s" % (prefix, uuid.uuid4().hex)
 def _root(path=None): return os.path.abspath(path or os.getcwd())
+def _monotonic_ns(): return time.monotonic_ns()
+def _boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id",encoding="ascii") as source:
+            value=source.read().strip()
+            return value or None
+    except OSError:
+        return None
 _transaction_local=threading.local()
 @contextlib.contextmanager
 def _transaction(root):
@@ -105,8 +114,26 @@ def _task(root, task_id):
     path=os.path.join(_task_dir(root),task_id+".json")
     try: return _read(path),path
     except (OSError, ValueError) as exc: raise GateError("task not found") from exc
+def _current_task_attempt(task):
+    attempts=task.get("attempts")
+    if not isinstance(attempts,list) or not attempts: raise GateError("task has no controller attempt ledger")
+    attempt=attempts[-1]
+    if not isinstance(attempt,dict): raise GateError("task attempt ledger is corrupt")
+    return attempt
+def _new_task_attempt(task, *, child_pid=None, provider_request_id=None):
+    if provider_request_id is not None and (not isinstance(provider_request_id,str) or not provider_request_id.strip()):
+        raise GateError("provider request id must be a non-empty string")
+    started=_monotonic_ns(); number=len(task.get("attempts",[]))+1
+    return {"attempt_id":_id("task-attempt"),"number":number,"status":"running",
+            "started_at":_now(),"started_monotonic_ns":started,
+            "deadline_monotonic_ns":started+task["contract"]["budgets"]["wall_seconds"]*1_000_000_000,
+            "monotonic_boot_id":_boot_id(),"provider_request_id":provider_request_id,
+            "provider_usage":{"input_tokens":None,"output_tokens":None,"estimated":False,"source":"unobserved"},
+            "provider_usage_events":[],"tool_calls":0,"captured_bytes":0,
+            "child_process_group":child_pid,"worker_budget_report":None,"terminal":None}
 def _checkpoint(root, reason, phase, task_id="orchestrator", role="orchestrator"):
-    return Stream(root).checkpoint(phase=phase, task_id=task_id, role=role, reason=reason, lineage_id=_lineage(root))
+    attempt=_active_attempt(root,phase) or _last_attempt(root,phase)
+    return Stream(root).checkpoint(phase=phase, task_id=task_id, role=role, reason=reason, lineage_id=_lineage(root), phase_attempt_id=attempt)
 def _pass_primitives(root):
     return [p for p in Stream(root).view()["primitives"].values() if p.get("status")=="pass"]
 def _primitive(root, primitive_id, input_digest, environment_digest):
@@ -137,6 +164,7 @@ def validate_contract(contract: dict[str,Any]):
     if role not in ROLES or phase not in PHASES or phase not in ROLE_PHASES[role]: raise GateError("role is not allowed in this phase")
     if not isinstance(contract["objective"],str) or not contract["objective"].strip(): raise GateError("contract needs an objective")
     if not all(isinstance(contract[k],list) for k in ("allowed_inputs","required_outputs","forbidden_actions","state_write_scope","stop_conditions")): raise GateError("contract list field is invalid")
+    if any(not is_digest(value) for value in contract["allowed_inputs"]): raise GateError("contract allowed_inputs must be canonical artifact digests")
     budgets=contract["budgets"]
     if not isinstance(budgets,dict) or set(budgets)!=set(DEFAULT_BUDGET) or any(not isinstance(v,int) or v<=0 for v in budgets.values()): raise GateError("contract must define bounded standard budgets")
     caps=contract["capabilities"]
@@ -208,10 +236,19 @@ def reusable_scout_result(root, contract, *, checkpoint_id, inputs, dependencies
         raise GateError("scout reuse is restricted to read-only solve-P1 roles")
     if _state(root) != "solve-P1" or not checkpoint_id:
         return None
-    if not os.path.isfile(os.path.join(root, ".rat", "checkpoints", checkpoint_id + ".json")):
-        return None
     lineage, attempt, run_id = _lineage(root), _active_attempt(root, "solve-P1"), _run_id(root)
     if not lineage or not attempt:
+        return None
+    try:
+        checked_inputs=require_inputs(inputs,allowed=contract["allowed_inputs"],root=os.path.join(root,".rat"))
+    except ValueError as exc:
+        raise GateError(str(exc)) from exc
+    try:
+        load_checkpoint(root,checkpoint_id,expected_run_id=run_id,
+                        expected_phase="solve-P1",expected_lineage_id=lineage,
+                        expected_phase_attempt_id=attempt,allowed_statuses={"handoff"},
+                        require_current_epoch=True)
+    except CheckpointError:
         return None
     if dependencies:
         try:
@@ -222,7 +259,7 @@ def reusable_scout_result(root, contract, *, checkpoint_id, inputs, dependencies
         if (task.get("status") != "completed" or task.get("role") != contract["role"]
                 or task.get("lineage_id") != lineage or task.get("phase_attempt_id") != attempt
                 or task.get("run_id") != run_id or task.get("checkpoint_id") != checkpoint_id
-                or task.get("contract") != contract or task.get("inputs") != list(inputs)
+                or task.get("contract") != contract or task.get("inputs") != checked_inputs
                 or task.get("dependencies") != list(dependencies)):
             continue
         output = task.get("output")
@@ -246,17 +283,27 @@ def reusable_scout_result(root, contract, *, checkpoint_id, inputs, dependencies
 
 
 @_serialized
-def start_task(root, contract, *, checkpoint_id, inputs, dependencies=(), primitive_id=None, input_digest=None, environment_digest=None, child_pid=None):
+def start_task(root, contract, *, checkpoint_id, inputs, dependencies=(), primitive_id=None,
+               input_digest=None, environment_digest=None, child_pid=None,
+               provider_request_id=None):
     root=_root(root); validate_contract(contract); phase=_state(root)
     if phase!=contract["phase"]: raise GateError("contract phase is not active")
-    if dependencies: _require_active_evidence(root,list(dependencies))
     role=contract["role"]; attempt=_active_attempt(root,phase); lineage=_lineage(root)
+    try: checked_inputs=require_inputs(inputs,allowed=contract["allowed_inputs"],root=os.path.join(root,".rat"))
+    except ValueError as exc: raise GateError(str(exc)) from exc
+    try:
+        load_checkpoint(root,checkpoint_id,expected_run_id=_run_id(root),
+                        expected_phase=phase,expected_lineage_id=lineage,
+                        expected_phase_attempt_id=attempt,allowed_statuses={"handoff"},
+                        require_current_epoch=True)
+    except CheckpointError as exc: raise GateError(str(exc)) from exc
+    if dependencies: _require_active_evidence(root,list(dependencies))
     active=[t for t in _tasks(root) if t["status"]=="running"]; same=[t for t in active if t["phase"]==phase and t.get("phase_attempt_id")==attempt]
     if phase in {"solve-P0","solve-P3","solve-P4"} and same: raise GateError("fan-out forbidden in this phase")
     if phase=="solve-P1":
         if len(same)>=3: raise GateError("solve-P1 scout cap is 3")
         locators={tuple(t.get("inputs",[])) for t in same}
-        if role in {"static-scout","dynamic-scout"} and tuple(inputs) in locators: raise GateError("duplicate P1 scout input is forbidden")
+        if role in {"static-scout","dynamic-scout"} and tuple(checked_inputs) in locators: raise GateError("duplicate P1 scout input is forbidden")
     if phase=="solve-P2":
         if role!="hypothesis": raise GateError("solve-P2 work must use hypothesis role")
         plans=[e["payload"] for e in Stream(root).read() if e["type"]=="fanout.planned" and e["payload"].get("phase_attempt_id")==attempt]
@@ -271,15 +318,13 @@ def start_task(root, contract, *, checkpoint_id, inputs, dependencies=(), primit
     if role=="skeptic":
         p4_attempt=_last_attempt(root,"solve-P4")
         if not any(v.get("verdict")=="pass" and v.get("exploit_phase_attempt_id")==p4_attempt for v in _verify_records(root,lineage)): raise GateError("skeptic requires prior concrete verification")
-    if not checkpoint_id: raise GateError("task requires a fixed input checkpoint")
-    cp=os.path.join(root,".rat","checkpoints",checkpoint_id+".json")
-    if not os.path.isfile(cp): raise GateError("checkpoint not found")
     if child_pid is not None:
         if not isinstance(child_pid,int) or child_pid<=0: raise GateError("invalid child process-group leader")
         try:
             if os.getpgid(child_pid)!=child_pid: raise GateError("child PID must be its own process-group leader")
         except ProcessLookupError as exc: raise GateError("child process does not exist") from exc
-    task={"schema":"rat.task-event/v1","task_id":_id("task"),"run_id":_run_id(root),"phase":phase,"phase_attempt_id":attempt,"lineage_id":lineage,"role":role,"contract":contract,"checkpoint_id":checkpoint_id,"inputs":list(inputs),"dependencies":list(dependencies),"primitive_id":primitive_id,"input_digest":input_digest,"environment_digest":environment_digest,"child_pid":child_pid,"status":"running","started_at":_now(),"budget_used":{}}
+    task={"schema":"rat.task-event/v2","task_id":_id("task"),"run_id":_run_id(root),"phase":phase,"phase_attempt_id":attempt,"lineage_id":lineage,"role":role,"contract":contract,"checkpoint_id":checkpoint_id,"inputs":checked_inputs,"dependencies":list(dependencies),"primitive_id":primitive_id,"input_digest":input_digest,"environment_digest":environment_digest,"child_pid":child_pid,"status":"running","started_at":_now(),"budget_used":{},"attempts":[],"terminal":None}
+    task["attempts"].append(_new_task_attempt(task,child_pid=child_pid,provider_request_id=provider_request_id))
     _write(os.path.join(_task_dir(root),task["task_id"]+".json"),task); Stream(root).append("task.started",task,task_id=task["task_id"]); _checkpoint(root,"task-start",phase,task["task_id"],role)
     return task
 
@@ -290,37 +335,251 @@ def _valid_output(root, task, output):
     try: _require_active_evidence(root,output["evidence_ids"])
     except GateError: return False
     return set(task["contract"]["required_outputs"]) <= set(output["outputs"])
+def _worker_budget_report(task, report):
+    report={} if report is None else report; limits=task["contract"]["budgets"]
+    if not isinstance(report,dict) or any(k not in limits or not isinstance(v,int) or isinstance(v,bool) or v<0 for k,v in report.items()):
+        raise GateError("invalid worker budget report")
+    # Diagnostic only.  Controller observations below are the stop-loss authority.
+    attempt=_current_task_attempt(task); attempt["worker_budget_report"]=dict(report)
+    task["budget_used"]=dict(report)
+
+def _provider_request(attempt, request_id):
+    if not isinstance(request_id,str) or not request_id.strip(): raise GateError("provider request id is required")
+    if attempt.get("provider_request_id") is None: attempt["provider_request_id"]=request_id
+    elif attempt["provider_request_id"]!=request_id: raise GateError("provider request id does not match the active task attempt")
+
+def _budget_violation(task, *, now_ns=None):
+    attempt=_current_task_attempt(task); limits=task["contract"]["budgets"]
+    if attempt.get("status")!="running": return None
+    if (now_ns if now_ns is not None else _monotonic_ns())>=attempt["deadline_monotonic_ns"]: return "wall_seconds"
+    if attempt["tool_calls"]>limits["tool_calls"]: return "tool_calls"
+    if attempt["captured_bytes"]>limits["inline_bytes"]: return "inline_bytes"
+    usage=attempt["provider_usage"]
+    if not usage.get("estimated"):
+        for field in ("input_tokens","output_tokens"):
+            if usage.get(field) is not None and usage[field]>limits[field]: return field
+    return None
+
+def _estimate_unobserved_usage(attempt):
+    usage=attempt["provider_usage"]
+    if usage.get("output_tokens") is None and attempt.get("captured_bytes",0)>0:
+        usage.update({"output_tokens":max(1,(attempt["captured_bytes"]+3)//4),
+                      "estimated":True,"source":"captured-bytes-estimate"})
+
+def _process_group_exists(pgid):
+    if not pgid: return False
+    if os.path.isdir("/proc"):
+        for name in os.listdir("/proc"):
+            if not name.isdigit(): continue
+            try:
+                with open(os.path.join("/proc",name,"stat"),encoding="ascii") as source:
+                    raw=source.read()
+                tail=raw[raw.rfind(")")+2:].split()
+                if len(tail)>2 and int(tail[2])==pgid and tail[0]!="Z": return True
+            except (OSError,ValueError):
+                continue
+        return False
+    try: os.killpg(pgid,0); return True
+    except ProcessLookupError: return False
+    except PermissionError: return True
+
+def _terminate_task(task):
+    attempt=_current_task_attempt(task)
+    pid=attempt.get("child_process_group") or task.get("child_pid")
+    requested=_now(); acknowledged=forced=None
+    if not pid: return {"process_group":None,"requested_at":requested,"acknowledged_at":requested,"forced_at":None}
+    try: os.killpg(pid,signal.SIGTERM)
+    except ProcessLookupError: acknowledged=_now()
+    else:
+        deadline=time.monotonic()+1.0
+        while time.monotonic()<deadline:
+            if not _process_group_exists(pid): acknowledged=_now(); break
+            time.sleep(.02)
+        if acknowledged is None:
+            try: os.killpg(pid,signal.SIGKILL); forced=_now()
+            except ProcessLookupError: acknowledged=_now()
+            deadline=time.monotonic()+1.0
+            while acknowledged is None and time.monotonic()<deadline:
+                if not _process_group_exists(pid): acknowledged=_now(); break
+                time.sleep(.02)
+    return {"process_group":pid,"requested_at":requested,"acknowledged_at":acknowledged,"forced_at":forced}
+
+def _preserve_late_output(root, task, path, output, reason):
+    raw=json.dumps(output,ensure_ascii=False,default=str).encode()
+    artifact=put_bytes(raw,kind="late-task-output",media_type="application/json",
+                       logical_name=task["task_id"]+".json",root=os.path.join(root,".rat"))
+    task.setdefault("late_output_artifacts",[]).append(artifact["digest"]); _write(path,task)
+    Stream(root).append("task.late_output",{"task_id":task["task_id"],"artifact":artifact["digest"],
+                                           "reason":reason,"terminal_id":(task.get("terminal") or {}).get("terminal_id")},
+                        task_id=task["task_id"])
+    return artifact["digest"]
+
+def _terminalize(root, task, path, status, reason, *, output=None, checkpoint=True):
+    if task.get("terminal") is not None: return task
+    if status not in TERMINAL: raise GateError("invalid terminal task status")
+    attempt=_current_task_attempt(task); cleanup=_terminate_task(task); finished_ns=_monotonic_ns()
+    _estimate_unobserved_usage(attempt)
+    terminal={"terminal_id":_id("terminal"),"status":status,"reason":reason,
+              "recorded_at":_now(),"recorded_monotonic_ns":finished_ns}
+    attempt.update({"status":status,"finished_at":terminal["recorded_at"],
+                    "finished_monotonic_ns":finished_ns,"terminal":terminal,"process_cleanup":cleanup})
+    task.update({"status":status,"finished_at":terminal["recorded_at"],"terminal":terminal,
+                 "process_cleanup":cleanup})
+    if status=="cancelled": task.update({"cancel_reason":reason,"cancelled_at":terminal["recorded_at"]})
+    if output is not None: task["output"]=output
+    _write(path,task)
+    event_type="task.cancelled" if status=="cancelled" else "task.finished"
+    Stream(root).append(event_type,task,task_id=task["task_id"])
+    if checkpoint: _checkpoint(root,"task-end",task["phase"],task["task_id"],task["role"])
+    return task
+
+def _cancel_budget(root, task, path, violation, *, checkpoint=True):
+    return _terminalize(root,task,path,"cancelled","budget-exhausted:"+violation,checkpoint=checkpoint)
+
 def _quarantine(root, task, path, output):
     raw=json.dumps(output,ensure_ascii=False,default=str).encode(); artifact=put_bytes(raw,kind="quarantined-agent-output",media_type="application/json",logical_name=task["task_id"]+".json",root=os.path.join(root,".rat"))
-    repairs=task.get("repair_attempts",0)+1; task.update({"repair_attempts":repairs,"quarantined_artifact":artifact["digest"],"status":"repair-needed" if repairs==1 else "cancelled","finished_at":_now()})
-    _write(path,task); Stream(root).append("task.output_quarantined",task,task_id=task["task_id"]); _checkpoint(root,"task-end",task["phase"],task["task_id"],task["role"])
-    raise GateError("schema-invalid output quarantined; one repair is allowed" if repairs==1 else "schema-invalid output cancelled after repair")
+    repairs=task.get("repair_attempts",0)+1; task.update({"repair_attempts":repairs,"quarantined_artifact":artifact["digest"]})
+    attempt=_current_task_attempt(task)
+    if repairs==1:
+        cleanup=_terminate_task(task); finished_ns=_monotonic_ns()
+        attempt.update({"status":"repair-needed","finished_at":_now(),"finished_monotonic_ns":finished_ns,"process_cleanup":cleanup})
+        task.update({"status":"repair-needed","finished_at":attempt["finished_at"],"process_cleanup":cleanup})
+        _write(path,task); Stream(root).append("task.output_quarantined",task,task_id=task["task_id"]); _checkpoint(root,"task-end",task["phase"],task["task_id"],task["role"])
+        raise GateError("schema-invalid output quarantined; one repair is allowed")
+    Stream(root).append("task.output_quarantined",task,task_id=task["task_id"])
+    _terminalize(root,task,path,"cancelled","schema-repair-exhausted")
+    raise GateError("schema-invalid output cancelled after repair")
+
+@_serialized
+def enforce_task_budget(root, task_id, *, now_monotonic_ns=None):
+    root=_root(root); task,path=_task(root,task_id)
+    if task.get("terminal") is not None: return task
+    if task.get("status")!="running": return task
+    violation=_budget_violation(task,now_ns=now_monotonic_ns)
+    return _cancel_budget(root,task,path,violation) if violation else task
+
+def monitor_task(root, task_id, *, poll_seconds=.02):
+    """Block in the controller until the task becomes terminal or its wall deadline fires."""
+    if not isinstance(poll_seconds,(int,float)) or poll_seconds<=0: raise GateError("invalid task monitor interval")
+    while True:
+        task=enforce_task_budget(root,task_id)
+        if task.get("terminal") is not None or task.get("status")!="running": return task
+        attempt=_current_task_attempt(task)
+        remaining=max(0,(attempt["deadline_monotonic_ns"]-_monotonic_ns())/1_000_000_000)
+        time.sleep(min(float(poll_seconds),remaining or float(poll_seconds)))
+
+@_serialized
+def task_budget_snapshot(root, task_id):
+    """Return controller-observed remaining budget for a broker/provider adapter."""
+    root=_root(root); task,path=_task(root,task_id)
+    if task.get("status")!="running" or task.get("terminal") is not None: raise GateError("task is not running")
+    violation=_budget_violation(task)
+    if violation:
+        _cancel_budget(root,task,path,violation)
+        raise GateError("task budget exceeded: "+violation)
+    attempt=_current_task_attempt(task); limits=task["contract"]["budgets"]
+    return {"task_id":task_id,"attempt_id":attempt["attempt_id"],
+            "wall_seconds":max(0.001,(attempt["deadline_monotonic_ns"]-_monotonic_ns())/1_000_000_000),
+            "tool_calls":max(0,limits["tool_calls"]-attempt["tool_calls"]),
+            "captured_bytes":max(0,limits["inline_bytes"]-attempt["captured_bytes"]),
+            "provider_usage":dict(attempt["provider_usage"])}
+
+@_serialized
+def record_task_tool_call(root, task_id):
+    root=_root(root); task,path=_task(root,task_id)
+    if task.get("status")!="running" or task.get("terminal") is not None: raise GateError("task is not running")
+    attempt=_current_task_attempt(task); attempt["tool_calls"]+=1
+    violation=_budget_violation(task)
+    if violation:
+        _cancel_budget(root,task,path,violation)
+        raise GateError("task budget exceeded: "+violation)
+    _write(path,task); return task
+
+@_serialized
+def record_task_captured_bytes(root, task_id, count):
+    root=_root(root); task,path=_task(root,task_id)
+    if not isinstance(count,int) or isinstance(count,bool) or count<0: raise GateError("captured byte count must be a non-negative integer")
+    if task.get("status")!="running" or task.get("terminal") is not None: raise GateError("task is not running")
+    attempt=_current_task_attempt(task); attempt["captured_bytes"]+=count
+    violation=_budget_violation(task)
+    if violation:
+        _cancel_budget(root,task,path,violation)
+        raise GateError("task budget exceeded: "+violation)
+    _write(path,task); return task
+
+@_serialized
+def record_provider_usage(root, task_id, request_id, *, input_tokens=None, output_tokens=None,
+                          usage_event_id=None):
+    root=_root(root); task,path=_task(root,task_id)
+    if task.get("status")!="running" or task.get("terminal") is not None: raise GateError("task is not running")
+    values={"input_tokens":input_tokens,"output_tokens":output_tokens}
+    if all(value is None for value in values.values()): raise GateError("provider usage must observe at least one token field")
+    if any(value is not None and (not isinstance(value,int) or isinstance(value,bool) or value<0) for value in values.values()): raise GateError("provider usage must be non-negative integers or null")
+    if usage_event_id is not None and (not isinstance(usage_event_id,str) or not usage_event_id): raise GateError("invalid provider usage event id")
+    attempt=_current_task_attempt(task); _provider_request(attempt,request_id)
+    event_id=usage_event_id or _id("usage")
+    if any(event["usage_event_id"]==event_id for event in attempt["provider_usage_events"]): raise GateError("duplicate provider usage event")
+    attempt["provider_usage_events"].append({"usage_event_id":event_id,"request_id":request_id,
+                                             "input_tokens":input_tokens,"output_tokens":output_tokens,
+                                             "observed_at":_now()})
+    usage=attempt["provider_usage"]
+    for field,value in values.items():
+        if value is not None: usage[field]=(usage[field] or 0)+value
+    usage.update({"estimated":False,"source":"provider"})
+    violation=_budget_violation(task)
+    if violation:
+        _cancel_budget(root,task,path,violation)
+        raise GateError("task budget exceeded: "+violation)
+    _write(path,task); return task
+
+@_serialized
+def record_provider_failure(root, task_id, request_id, reason):
+    root=_root(root); task,path=_task(root,task_id)
+    if not isinstance(reason,str) or not reason.strip(): raise GateError("provider failure needs a reason")
+    if task.get("status")!="running" or task.get("terminal") is not None: raise GateError("task is not running")
+    _provider_request(_current_task_attempt(task),request_id)
+    return _terminalize(root,task,path,"failed","provider-failure:"+reason)
+
 @_serialized
 def finish_task(root, task_id, status, output=None, budget_used=None):
     root=_root(root); task,path=_task(root,task_id)
-    if task["status"]!="running":
-        if task["status"]=="cancelled" and output is not None:
-            artifact=put_bytes(json.dumps(output,ensure_ascii=False,default=str).encode(),kind="late-after-invalidation",media_type="application/json",logical_name=task_id+".json",root=os.path.join(root,".rat")); Stream(root).append("task.late_output",{"task_id":task_id,"artifact":artifact["digest"],"reason":task.get("cancel_reason")},task_id=task_id)
-        raise GateError("task is not running")
     if status not in TERMINAL: raise GateError("invalid terminal task status")
-    used=budget_used or {}; limits=task["contract"]["budgets"]
-    if not isinstance(used,dict) or any(k not in limits or not isinstance(v,int) or v<0 for k,v in used.items()): raise GateError("invalid budget usage")
+    if task["status"]!="running" or task.get("terminal") is not None:
+        if output is not None and task.get("terminal") is not None:
+            _worker_budget_report(task,budget_used)
+            _preserve_late_output(root,task,path,output,task["terminal"]["reason"])
+        raise GateError("task is not running")
+    _worker_budget_report(task,budget_used)
+    violation=_budget_violation(task)
+    if violation:
+        _cancel_budget(root,task,path,violation)
+        if output is not None: _preserve_late_output(root,task,path,output,"budget-exhausted:"+violation)
+        raise GateError("task budget exceeded: "+violation)
+    if output is not None:
+        raw=json.dumps(output,ensure_ascii=False,default=str).encode()
+        _current_task_attempt(task)["captured_bytes"]+=len(raw)
+        violation=_budget_violation(task)
+        if violation:
+            _cancel_budget(root,task,path,violation)
+            _preserve_late_output(root,task,path,output,"budget-exhausted:"+violation)
+            raise GateError("task budget exceeded: "+violation)
     if status=="completed" and not _valid_output(root,task,output): _quarantine(root,task,path,output)
-    if any(used.get(k,0)>limits[k] for k in limits): status="cancelled"; output={"reason":"stop-loss:budget-exhausted"}
-    task.update({"status":status,"finished_at":_now(),"output":output,"budget_used":used}); _write(path,task); Stream(root).append("task.finished",task,task_id=task_id); _checkpoint(root,"task-end",task["phase"],task_id,task["role"])
-    return task
+    reason={"completed":"completed","cancelled":"worker-cancelled","failed":"worker-failed"}[status]
+    return _terminalize(root,task,path,status,reason,output=output)
+
 @_serialized
-def repair_task(root, task_id, output, budget_used=None):
+def repair_task(root, task_id, output, budget_used=None, provider_request_id=None):
     root=_root(root); task,path=_task(root,task_id)
-    if task.get("status")!="repair-needed" or task.get("repair_attempts")!=1: raise GateError("task has no permitted repair")
-    task["status"]="running"; _write(path,task); return finish_task(root,task_id,"completed",output,budget_used)
+    if task.get("status")!="repair-needed" or task.get("repair_attempts")!=1 or task.get("terminal") is not None: raise GateError("task has no permitted repair")
+    task["status"]="running"; task["attempts"].append(_new_task_attempt(task,provider_request_id=provider_request_id)); _write(path,task)
+    return finish_task(root,task_id,"completed",output,budget_used)
+
 @_serialized
 def cancel_task(root, task_id, reason):
     root=_root(root); task,path=_task(root,task_id)
-    if task["status"]!="running": raise GateError("task is not running")
+    if task["status"]!="running" or task.get("terminal") is not None: raise GateError("task is not running")
     if not isinstance(reason,str) or not reason.strip(): raise GateError("cancellation needs a reason")
-    task.update({"status":"cancelled","cancel_reason":reason,"cancelled_at":_now(),"cancellation":_terminate_task(task)})
-    _write(path,task); Stream(root).append("task.cancelled",task,task_id=task_id); _checkpoint(root,"task-end",task["phase"],task_id,task["role"]); return task
+    return _terminalize(root,task,path,"cancelled",reason)
 
 @_serialized
 def plan_fanout(root, branches, trigger, budget):
@@ -348,22 +607,6 @@ def converge(root, retained, refuted, unknowns, rationale):
     if not (retained|refuted|unknowns)<=valid or retained&unknowns or not (retained|refuted) or not isinstance(rationale,list) or not rationale: raise GateError("converge must classify planned branches with rationale")
     report={"schema":"rat.converge-report/v1","converge_id":_id("converge"),"run_id":_run_id(root),"phase_attempt_id":attempt,"lineage_id":_lineage(root),"retained":sorted(retained),"refuted":sorted(refuted),"unknowns":sorted(unknowns),"rationale":rationale}; Stream(root).append("fanout.converged",report); _checkpoint(root,"converge","solve-P2"); return report
 
-def _terminate_task(task):
-    pid=task.get("child_pid")
-    if not pid: return {"requested_at":_now(),"acknowledged_at":None,"forced_at":None}
-    requested=_now(); acknowledged=forced=None
-    try: os.killpg(pid,signal.SIGTERM)
-    except ProcessLookupError: acknowledged=_now()
-    else:
-        deadline=time.monotonic()+1.0
-        while time.monotonic()<deadline:
-            try: os.kill(pid,0)
-            except ProcessLookupError: acknowledged=_now(); break
-            time.sleep(.02)
-        if acknowledged is None:
-            try: os.killpg(pid,signal.SIGKILL); forced=_now()
-            except ProcessLookupError: acknowledged=_now()
-    return {"requested_at":requested,"acknowledged_at":acknowledged,"forced_at":forced}
 @_serialized
 def invalidate(root, observation_ids, reason):
     root=_root(root)
@@ -371,7 +614,9 @@ def invalidate(root, observation_ids, reason):
     s=Stream(root); event=s.append("evidence.invalidated",{"observation_ids":list(observation_ids),"reason":reason}); affected=[]
     for task in _tasks(root):
         if task["status"]=="running" and set(task.get("dependencies",[]))&set(observation_ids):
-            task.update({"status":"cancelled","cancel_reason":"invalidation:"+event["event_id"],"cancelled_at":_now(),"cancellation":_terminate_task(task)}); _write(os.path.join(_task_dir(root),task["task_id"]+".json"),task); s.append("task.cancelled",task,task_id=task["task_id"]); affected.append(task["task_id"])
+            path=os.path.join(_task_dir(root),task["task_id"]+".json")
+            _terminalize(root,task,path,"cancelled","invalidation:"+event["event_id"],checkpoint=False)
+            affected.append(task["task_id"])
     phase=_state(root) or "solve-P0"; _checkpoint(root,"invalidation",phase); return {"event_id":event["event_id"],"cancelled":affected}
 
 @_serialized
@@ -443,9 +688,14 @@ def record_verification(root, report_digest, evidence_ids):
 def context_bundle(root, checkpoint_id, phase, budget):
     root=_root(root)
     if phase not in PHASES or not isinstance(budget,int) or budget<=0 or budget>DEFAULT_BUDGET["inline_bytes"]: raise GateError("invalid context request")
-    path=os.path.join(root,".rat","checkpoints",checkpoint_id+".json")
-    if not os.path.isfile(path): raise GateError("checkpoint not found")
-    cp=_read(path); delta=Stream(root).delta(cp["event_cursor"]); payload={"checkpoint_id":checkpoint_id,"phase":phase,"cursor":cp["event_cursor"],"delta":[{"seq":e["seq"],"type":e["type"],"event_id":e["event_id"]} for e in delta]}; raw=json.dumps(payload,separators=(",",":"),ensure_ascii=False).encode()
+    if _state(root)!=phase: raise GateError("context phase is not active")
+    try:
+        cp=load_checkpoint(root,checkpoint_id,expected_run_id=_run_id(root),
+                           expected_phase=phase,expected_lineage_id=_lineage(root),
+                           expected_phase_attempt_id=_active_attempt(root,phase),
+                           allowed_statuses={"handoff"},require_current_epoch=True)
+    except CheckpointError as exc: raise GateError(str(exc)) from exc
+    delta=Stream(root).delta(cp["event_cursor"]); payload={"checkpoint_id":checkpoint_id,"phase":phase,"cursor":cp["event_cursor"],"delta":[{"seq":e["seq"],"type":e["type"],"event_id":e["event_id"]} for e in delta]}; raw=json.dumps(payload,separators=(",",":"),ensure_ascii=False).encode()
     if len(raw)>budget:
         artifact=put_bytes(raw,kind="context-delta",media_type="application/json",logical_name="delta.json",root=os.path.join(root,".rat")); payload={"checkpoint_id":checkpoint_id,"phase":phase,"cursor":cp["event_cursor"],"delta_artifact":artifact["digest"],"truncated":True}
     return payload

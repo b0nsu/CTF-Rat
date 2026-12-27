@@ -76,13 +76,49 @@ record_decomp_invocation(){
 trap record_decomp_invocation EXIT
 emit_file(){
   local result_status=ok
+  local partial_reason=""
   DECOMP_RESULT_CLASS=valid-analysis-result
   if grep -qE 'Control flow encountered bad instruction data|Bad instruction|halt_baddata' "$1"; then
     result_status=partial
     DECOMP_RESULT_STATUS=partial
     DECOMP_RESULT_CLASS=partial
+    partial_reason="ghidra-bad-instruction: decompiler hit undecodable control flow (common on stripped Rust/Go/obfuscated code)"
     echo "[!] Ghidra bad-instruction: 결과 partial. revq 함수 주소와 ELF VMA를 대조한 뒤 objdump -d --start-address=<FILE_VADDR> --stop-address=<END> 사용 (PIE revq 기본 load base=0x400000; file VADDR와 구분)." >&2
     echo "RAT_STATUS=partial RAT_EXIT=0" >&2
+    # #156: on partial, surface recovered function/address candidates (from the
+    # revq sidecar if present, else the Ghidra index) and machine-readable next
+    # steps, so the caller is not left with a bare "partial".
+    PYTHONPATH="$CTF_HOME/bin${PYTHONPATH:+:$PYTHONPATH}" python3 - "$BIN" "$CACHE" <<'PY' >&2 || true
+import json, os, sys
+binary, cache = sys.argv[1], sys.argv[2]
+cands = []
+revq = binary + ".revq.json"
+try:
+    with open(revq, encoding="utf-8") as fh:
+        data = json.load(fh)
+    for f in (data.get("functions") or [])[:20]:
+        if isinstance(f, dict) and "addr" in f:
+            cands.append("%s @ 0x%x" % (f.get("name", "?"), int(f["addr"])))
+except (OSError, ValueError, TypeError):
+    pass
+if not cands:
+    idx = os.path.join(cache, "_index.txt")
+    try:
+        with open(idx, encoding="utf-8", errors="replace") as fh:
+            for line in list(fh)[:20]:
+                p = line.rstrip("\n").split("\t")
+                if len(p) >= 2:
+                    cands.append("%s @ 0x%s" % (p[1], p[0]))
+    except OSError:
+        pass
+if cands:
+    print("[decomp:partial] recovered function candidates (first %d):" % len(cands))
+    for c in cands:
+        print("    " + c)
+else:
+    print("[decomp:partial] no function candidates recovered; try `revq <bin>` first to build the address map.")
+print("[decomp:partial] next: objdump -d --start-address=<VADDR> --stop-address=<END> <bin>, or gdbq for dynamic inspection.")
+PY
   fi
   if [ -n "$FUNC" ]; then
     PYTHONPATH="$CTF_HOME/bin${PYTHONPATH:+:$PYTHONPATH}" python3 - "$BIN" "$FUNC" "$1" "$result_status" <<'PY' >/dev/null 2>&1 || true
@@ -99,9 +135,34 @@ record_followup_result(os.path.dirname(binary), digest, "decomp", {
 PY
   fi
   if [ "$FORMAT" = json ]; then
-    python3 - "$1" "$result_status" <<'PY'
-import json,sys
-print(json.dumps({'schema':'rat.decomp-result/v1','status':sys.argv[2],'source':'decompile','content':open(sys.argv[1],errors='replace').read()}))
+    python3 - "$1" "$result_status" "$partial_reason" "$BIN" "$CACHE" <<'PY'
+import json, os, sys
+result_path, status, reason, binary, cache = sys.argv[1:6]
+doc = {'schema': 'rat.decomp-result/v1', 'status': status, 'source': 'decompile',
+       'content': open(result_path, errors='replace').read()}
+if status == 'partial':
+    # #156: machine-readable reason + candidates + next steps, not just status.
+    doc['reason'] = reason or 'partial decompile'
+    cands = []
+    try:
+        with open(binary + '.revq.json', encoding='utf-8') as fh:
+            for f in (json.load(fh).get('functions') or [])[:20]:
+                if isinstance(f, dict) and 'addr' in f:
+                    cands.append({'name': f.get('name'), 'addr': '0x%x' % int(f['addr'])})
+    except (OSError, ValueError, TypeError):
+        pass
+    if not cands:
+        try:
+            with open(os.path.join(cache, '_index.txt'), encoding='utf-8', errors='replace') as fh:
+                for line in list(fh)[:20]:
+                    p = line.rstrip('\n').split('\t')
+                    if len(p) >= 2:
+                        cands.append({'name': p[1], 'addr': '0x' + p[0]})
+        except OSError:
+            pass
+    doc['candidates'] = cands
+    doc['next_steps'] = ['objdump -d --start-address=<VADDR> --stop-address=<END> <bin>', 'gdbq', 'revq <bin>']
+print(json.dumps(doc))
 PY
   else
     cat "$1"

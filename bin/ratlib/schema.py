@@ -6,6 +6,7 @@ from typing import Any, Mapping
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 ID = re.compile(r"(?:[a-z][a-z0-9-]*_[a-z2-7]+|[0-9a-f-]{16,})\Z")
+CHECKPOINT_ID = re.compile(r"checkpoint_[0-9a-f]{32}\Z")
 STATES = {"proposed", "supported", "confirmed", "verified", "consumed", "refuted", "invalidated", "stale"}
 
 class ValidationError(ValueError): pass
@@ -69,7 +70,45 @@ def finding(d):
     if not isinstance(d["revision"], int) or isinstance(d["revision"], bool) or d["revision"] < 1: raise ValidationError("invalid finding revision")
 def checkpoint(d):
     _need(d,("schema","checkpoint_id","run_id","created_at","reason","phase","task_id","role","event_cursor","active","invalidation_cursor","context_artifact","budgets","status")); _iso(d["created_at"])
+    _strict(d,{"schema","checkpoint_id","run_id","created_at","reason","phase","task_id","role","lineage_id","phase_attempt_id","event_cursor","active","invalidation_cursor","context_artifact","budgets","status","verified_findings","supported_hypotheses","ruled_out","unresolved_unknowns","next_probes","supersedes","overflow_artifact","extensions"})
+    if not isinstance(d["checkpoint_id"],str) or not CHECKPOINT_ID.fullmatch(d["checkpoint_id"]): raise ValidationError("invalid checkpoint id")
+    for field in ("run_id","reason","phase","task_id","role"):
+        if not isinstance(d[field],str) or not d[field]: raise ValidationError("invalid checkpoint %s" % field)
     if d["status"] not in {"open","handoff","converged","cancelled","terminal"}: raise ValidationError("invalid checkpoint status")
+    for field in ("lineage_id","phase_attempt_id"):
+        if field in d and d[field] is not None and (not isinstance(d[field],str) or not d[field]): raise ValidationError("invalid checkpoint %s" % field)
+    for field in ("event_cursor","invalidation_cursor"):
+        value=d[field]
+        if (not isinstance(value,Mapping) or set(value)!={"stream_id","seq"}
+                or not isinstance(value.get("stream_id"),str)
+                or not isinstance(value.get("seq"),int) or isinstance(value.get("seq"),bool)
+                or value["seq"]<0):
+            raise ValidationError("invalid checkpoint %s" % field)
+    active=d["active"]
+    if (not isinstance(active,Mapping)
+            or any(not isinstance(key,str) or not isinstance(value,list)
+                   or any(not isinstance(item,str) or not item for item in value)
+                   for key,value in active.items())):
+        raise ValidationError("invalid checkpoint active snapshot")
+    budgets=d["budgets"]
+    if (not isinstance(budgets,Mapping)
+            or any(not isinstance(key,str) or not key
+                   or not isinstance(value,int) or isinstance(value,bool) or value<0
+                   for key,value in budgets.items())):
+        raise ValidationError("invalid checkpoint budgets")
+    _digest(d["context_artifact"])
+    for field in ("verified_findings","supported_hypotheses","ruled_out","unresolved_unknowns"):
+        if field in d and (not isinstance(d[field],list)
+                           or any(not isinstance(item,str) or not item for item in d[field])):
+            raise ValidationError("invalid checkpoint %s" % field)
+    if "next_probes" in d and (not isinstance(d["next_probes"],list)
+                                or any(not isinstance(item,Mapping) for item in d["next_probes"])):
+        raise ValidationError("invalid checkpoint next_probes")
+    if "supersedes" in d and d["supersedes"] is not None and (
+            not isinstance(d["supersedes"],str) or not CHECKPOINT_ID.fullmatch(d["supersedes"])):
+        raise ValidationError("invalid checkpoint supersedes")
+    if "overflow_artifact" in d: _digest(d["overflow_artifact"])
+    if "extensions" in d and not isinstance(d["extensions"],Mapping): raise ValidationError("invalid checkpoint extensions")
 def primitive(d):
     _need(d,("schema","primitive_id","name","class","status","input_digest","environment_digest","self_evidence","constraints","side_effects","remote_equivalent","producer","revision")); _strict(d,{"schema","primitive_id","name","class","status","input_digest","environment_digest","self_evidence","constraints","side_effects","remote_equivalent","producer","revision","extensions"})
     if d["status"] not in {"candidate","pass","fail","blocked","stale"}: raise ValidationError("invalid primitive status")

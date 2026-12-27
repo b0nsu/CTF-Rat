@@ -12,8 +12,10 @@ import shutil
 import stat
 from typing import Iterable
 
-from .artifact import get, put_bytes
-from .orchestration import GateError, validate_contract
+from .artifact import get, put_bytes, require_inputs
+from .orchestration import (GateError, record_task_captured_bytes,
+                            record_task_tool_call, task_budget_snapshot,
+                            validate_contract)
 from .runner import run
 
 _ACTIONS={"network-write":"network_write", "repository-write":"repository_write",
@@ -35,14 +37,8 @@ def authorize(contract: dict, action: str, *, inputs: Iterable[str]=(),
     if action=="tool-run":
         if not tool or os.path.basename(tool) not in contract["capabilities"].get("tool_allowlist",[]):
             raise GateError("tool is not allowlisted for this role")
-    permitted=contract["allowed_inputs"]
-    checked=[]
-    for digest in inputs:
-        if not isinstance(digest,str) or not digest.startswith("sha256:"): raise GateError("broker inputs must be artifact digests")
-        if digest not in permitted: raise GateError("artifact input is outside the role allowlist")
-        try: get(digest,root=artifact_root)
-        except Exception as exc: raise GateError("artifact input is missing or corrupt") from exc
-        checked.append(digest)
+    try: checked=require_inputs(inputs,allowed=contract["allowed_inputs"],root=artifact_root)
+    except ValueError as exc: raise GateError(str(exc)) from exc
     return {"authorized":True,"role":contract["role"],"phase":contract["phase"],"action":action,"inputs":checked,"state_event":state_event,"tool":os.path.basename(tool) if tool else None}
 
 def _materialize(root: str, digest: str, *, executable: bool=False) -> str:
@@ -103,13 +99,15 @@ def _sandbox_argv(argv: list[str], *, root: str, challenge_dir: str, network_wri
 
 def run_authorized(contract: dict, argv: list[str], *, inputs: Iterable[str]=(),
                    bindings: dict[int,str] | None=None, artifact_root: str | None=None,
-                   ctf_home: str | None=None, challenge_dir: str | None=None) -> dict:
+                   ctf_home: str | None=None, challenge_dir: str | None=None,
+                   task_root: str | None=None, task_id: str | None=None) -> dict:
     """Execute a contract-approved CTF-Rat tool with the role wall budget.
 
     The executable identity is pinned to ``CTF_HOME/bin``: an allowlisted
     basename alone is not sufficient to substitute an arbitrary lookalike.
     """
     if not isinstance(argv,list) or not argv or not all(isinstance(arg,str) and arg for arg in argv): raise GateError("broker command must be argv-only")
+    if (task_root is None)!=(task_id is None): raise GateError("broker task accounting requires both task root and task id")
     root=os.path.abspath(artifact_root or os.path.join(os.getcwd(),".rat"))
     tool=os.path.basename(argv[0]); decision=authorize(contract,"tool-run",inputs=inputs,tool=tool,artifact_root=root)
     home=os.path.abspath(ctf_home or os.environ.get("CTF_HOME") or os.path.join(os.path.dirname(__file__),"..",".."))
@@ -119,15 +117,26 @@ def run_authorized(contract: dict, argv: list[str], *, inputs: Iterable[str]=(),
     challenge=os.path.abspath(challenge_dir or os.getcwd())
     if os.path.commonpath([home,challenge])!=home: raise GateError("broker challenge directory must be inside CTF_HOME")
     command=_sandbox_argv(bound,root=root,challenge_dir=challenge,network_write=contract["capabilities"]["network_write"])
-    result=run(command,cwd=challenge,timeout_seconds=contract["budgets"]["wall_seconds"],spool_dir=os.path.join(root,"tmp"),tool_version="rat-broker/v1")
+    ledger=None
+    if task_id is not None:
+        record_task_tool_call(task_root,task_id)
+        ledger=task_budget_snapshot(task_root,task_id)
+    timeout=min(contract["budgets"]["wall_seconds"],ledger["wall_seconds"] if ledger else contract["budgets"]["wall_seconds"])
+    output_cap=max(1,ledger["captured_bytes"] if ledger else contract["budgets"]["inline_bytes"])
+    result=run(command,cwd=challenge,timeout_seconds=timeout,max_output_bytes=output_cap,
+               terminate_on_output_limit=True,spool_dir=os.path.join(root,"tmp"),tool_version="rat-broker/v1")
     artifacts=[]
     for label,captured in (("stdout",result.stdout),("stderr",result.stderr)):
         data=open(captured.spool_path,"rb").read() if captured.spool_path else captured.preview
         record=put_bytes(data,kind="broker-"+label,media_type="application/octet-stream",logical_name=label+".bin",root=root)
         artifacts.append({k:record[k] for k in ("digest","kind","media_type","size","logical_name")})
+    if task_id is not None:
+        record_task_captured_bytes(task_root,task_id,result.stdout.total_bytes+result.stderr.total_bytes)
     if result.exit_code and b"bwrap:" in result.stderr.preview:
         raise GateError("broker sandbox could not enforce execution policy")
-    return {"authorized":True,"tool":tool,"exit_code":result.exit_code,"timed_out":result.timed_out,"duration_ms":result.duration_ms,"artifacts":artifacts,"sandbox":{"network":"inherit" if contract["capabilities"]["network_write"] else "none","filesystem":"repository-read-only"}}
+    return {"authorized":True,"tool":tool,"exit_code":result.exit_code,"timed_out":result.timed_out,
+            "output_limited":result.output_limited,"duration_ms":result.duration_ms,"artifacts":artifacts,
+            "sandbox":{"network":"inherit" if contract["capabilities"]["network_write"] else "none","filesystem":"repository-read-only"}}
 
 def main(argv=None):
     import argparse
@@ -138,6 +147,8 @@ def main(argv=None):
     parser.add_argument("--input",action="append",default=[])
     parser.add_argument("--state-event")
     parser.add_argument("--tool")
+    parser.add_argument("--task-root")
+    parser.add_argument("--task-id")
     parser.add_argument("--bind",action="append",default=[],metavar="INDEX=DIGEST")
     parser.add_argument("--run",nargs=__import__("argparse").REMAINDER,default=[])
     args=parser.parse_args(argv)
@@ -150,7 +161,9 @@ def main(argv=None):
             bindings[index]=digest
         if args.run:
             if args.action!="tool-run": raise GateError("--run requires tool-run action")
-            print(json.dumps(run_authorized(contract,args.run,inputs=args.input,bindings=bindings,artifact_root=args.root),sort_keys=True))
+            print(json.dumps(run_authorized(contract,args.run,inputs=args.input,bindings=bindings,
+                                            artifact_root=args.root,task_root=args.task_root,
+                                            task_id=args.task_id),sort_keys=True))
         else:
             print(json.dumps(authorize(contract,args.action,inputs=args.input,state_event=args.state_event,tool=args.tool,artifact_root=args.root),sort_keys=True))
         return 0

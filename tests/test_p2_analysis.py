@@ -201,7 +201,57 @@ class ProfileElfProtections(unittest.TestCase):
   d1,p1=self._profile(exe); self.assertEqual(d1["cache_state"],"miss")
   d2,p2=self._profile(exe); self.assertEqual(d2["cache_state"],"hit")
   self.assertEqual(d1["summary"]["coverage"],d2["summary"]["coverage"])
+ def test_canary_emitted_as_derived_fact_when_stack_protected(self):
+  # F5: a stack-protected binary imports __stack_chk_fail; the card reads
+  # elf.canary, so the producer must emit it. It is import-derived, not direct.
+  exe=self._compile("canary","-no-pie","-fno-pie","-fstack-protector-all")
+  doc,prof=self._profile(exe,"--no-cache")
+  facts={f["kind"]:f for f in prof["facts"]}
+  self.assertIn("elf.canary",facts)
+  self.assertEqual(facts["elf.canary"]["value"],True)
+  self.assertEqual(facts["elf.canary"]["quality"],"derived")  # never 'direct'
+  self.assertIn("__stack_chk_fail",prof["imports"])
+  # when the fact is present it must not be listed as omitted/unknown
+  self.assertFalse(any("elf.canary" in o for o in doc["summary"]["coverage_omitted"]))
+ def test_canary_omitted_not_false_when_no_stack_chk_import(self):
+  # F5: absence of __stack_chk_fail is 'unknown', not proven 'no canary'.
+  # The producer must omit the fact (never assert value False) and name the
+  # gap in coverage_omitted so the card does not read a missing key as absence.
+  exe=self._compile("nocanary","-no-pie","-fno-pie","-fno-stack-protector")
+  doc,prof=self._profile(exe,"--no-cache")
+  kinds=[f["kind"] for f in prof["facts"]]
+  self.assertNotIn("elf.canary",kinds)  # omitted, not a False fact
+  self.assertTrue(any("elf.canary" in o for o in doc["summary"]["coverage_omitted"]))
+ def test_canary_coverage_omitted_survives_cache_hit(self):
+  exe=self._compile("nocanary2","-no-pie","-fno-pie","-fno-stack-protector")
+  d1,p1=self._profile(exe); self.assertEqual(d1["cache_state"],"miss")
+  d2,p2=self._profile(exe); self.assertEqual(d2["cache_state"],"hit")
+  self.assertEqual(d1["summary"]["coverage_omitted"],d2["summary"]["coverage_omitted"])
   self.assertEqual(sorted(p1["imports"]),sorted(p2["imports"]))
-  self.assertEqual([f for f in p1["facts"]],[f for f in p2["facts"]])
+  self.assertEqual(p1["facts"],p2["facts"])
+ def test_coverage_is_honest_when_dynamic_symbol_scan_unavailable(self):
+  # Review finding: when readelf's dynamic-symbol scan does not run (readelf
+  # missing/errored), the profile must NOT claim dynamic-symbol coverage nor
+  # assert "no __stack_chk_fail import found"; it reports the scan as unavailable.
+  exe=self._compile("canary3","-no-pie","-fno-pie","-fstack-protector-all")
+  # A PATH that keeps gcc's deps but shadows readelf with a failing stub.
+  shim=self.work/"shim"; shim.mkdir()
+  (shim/"readelf").write_text("#!/bin/sh\nexit 127\n"); (shim/"readelf").chmod(0o755)
+  env=dict(os.environ, PATH=str(shim)+os.pathsep+os.environ.get("PATH",""))
+  p=subprocess.run([str(BIN/"rat-profile"),str(exe),"--store",str(self.store),
+                    "--format","json","--no-cache"],text=True,capture_output=True,env=env)
+  self.assertEqual(p.returncode,0,p.stderr)
+  doc=json.loads(p.stdout)
+  get=__import__("ratlib.artifact",fromlist=["get"]).get
+  prof=json.loads(get(doc["artifacts"][0]["digest"],root=str(self.store)))
+  kinds={f["kind"] for f in prof["facts"]}
+  # still recognized as ELF via the header, but the dynsym scan is marked not-run
+  self.assertIn("elf.dynsym-scanned",kinds)
+  scanned={f["kind"]:f["value"] for f in prof["facts"]}["elf.dynsym-scanned"]
+  self.assertFalse(scanned)
+  self.assertIn("dynamic-symbol scan unavailable",doc["summary"]["coverage"])
+  # canary is unknown (scan unavailable), never asserted absent
+  self.assertNotIn("elf.canary",kinds)
+  self.assertTrue(any("scan unavailable" in o for o in doc["summary"]["coverage_omitted"]))
 
 if __name__=="__main__": unittest.main()

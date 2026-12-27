@@ -3,7 +3,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__),"..","bin"))
 from ratlib.artifact import put_bytes
 from ratlib.broker import authorize, run_authorized
-from ratlib.orchestration import DEFAULT_BUDGET, GateError
+from ratlib.orchestration import DEFAULT_BUDGET, GateError, enter, start_task
 from ratlib.runner import CapturedStream, RunResult
 
 def contract(**overrides):
@@ -12,7 +12,7 @@ def contract(**overrides):
 
 class BrokerTests(unittest.TestCase):
  def runner(self, argv, **kwargs):
-  self.argv=argv
+  self.argv=argv; self.runner_calls=getattr(self,"runner_calls",0)+1
   empty=CapturedStream(b"",0,False,None)
   return RunResult(argv,0,0,False,False,1,empty,empty,"inherit",None,False,"test")
  def test_denies_ungranted_capabilities_and_state_scope(self):
@@ -36,3 +36,15 @@ class BrokerTests(unittest.TestCase):
    self.assertTrue(result["authorized"]); self.assertIn("--unshare-net",self.argv); self.assertIn("--ro-bind",self.argv); self.assertIn(os.path.join(d,"materialized",binary["digest"][7:]),self.argv)
    with self.assertRaises(GateError): run_authorized(c,[os.path.join(root,"bin","rat-profile"),"--binary","/tmp/attacker"],inputs=[binary["digest"]],artifact_root=d,ctf_home=root,challenge_dir=root)
    with self.assertRaises(GateError): run_authorized(contract(),[sys.executable,"-c","pass"],artifact_root=d,ctf_home=root)
+ def test_broker_reserves_controller_owned_tool_calls(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=os.path.abspath(os.path.join(os.path.dirname(__file__),"..")); budgets=dict(DEFAULT_BUDGET); budgets["tool_calls"]=1
+   c=contract(role="orchestrator",phase="solve-P0",budgets=budgets)
+   checkpoint=enter(d,"solve-P0")
+   task=start_task(d,c,checkpoint_id=checkpoint["checkpoint_id"],inputs=[])
+   self.runner_calls=0
+   with patch("ratlib.broker.run",self.runner), patch("ratlib.broker.shutil.which",return_value="/usr/bin/bwrap"):
+    run_authorized(c,[os.path.join(root,"bin","rat-profile")],artifact_root=os.path.join(d,".rat"),ctf_home=root,challenge_dir=root,task_root=d,task_id=task["task_id"])
+    with self.assertRaisesRegex(GateError,"tool_calls"):
+     run_authorized(c,[os.path.join(root,"bin","rat-profile")],artifact_root=os.path.join(d,".rat"),ctf_home=root,challenge_dir=root,task_root=d,task_id=task["task_id"])
+   self.assertEqual(self.runner_calls,1)

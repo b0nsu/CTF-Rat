@@ -184,13 +184,19 @@ class NewchalWasmScaffoldTests(unittest.TestCase):
         self.assertNotIn('ELF("./', exploit)
         self.assertIn("from ratlib import wasm", exploit)
 
-    def test_non_wasm_unknown_still_uses_elf_route(self):
-        # A non-ELF, non-WASM blob falls back to the ELF/route branch (unchanged).
+    def test_non_wasm_unknown_gets_source_safe_stub_not_elf(self):
+        # F4: a non-ELF, non-WASM, non-Python blob is unclassified and must NOT
+        # be handed the generic pwntools ELF() template (which fails at import and
+        # misleads the PWN checklist).  It gets a bounded source-safe stub, while
+        # route is still invoked for provisional evidence.
         proc, exploit = self._scaffold_wasm(b"not a wasm module at all")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("RAT_ROUTE_INVOKED", proc.stdout)
         self.assertNotIn("WebAssembly core module", proc.stdout)
-        self.assertIn('ELF("./', exploit)
+        self.assertNotIn('ELF("./', exploit)
+        self.assertNotIn("from pwn import", exploit)
+        self.assertIn("Unclassified artifact", exploit)
+        self.assertIn("raise SystemExit", exploit)
 
 
 if __name__ == "__main__":

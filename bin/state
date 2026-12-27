@@ -5,6 +5,7 @@ from ratlib.runner import run
 from ratlib.state_v2 import Stream, migrate_v1, revise_finding, revise_primitive, consume_primitive, cursor as event_cursor, trusted_offset_inputs, project_trusted_offsets, FAILURE_CLASSES
 from ratlib.compact import budget_compact, bounded_delta_bytes
 from ratlib.schema import validate, ValidationError
+from ratlib.checkpoint import CheckpointError, load_checkpoint
 STATE = "STATE.jsonl"
 CTF_HOME = os.environ.get("CTF_HOME", os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")))
 SCHEMAS_DIR = os.path.join(CTF_HOME, "schemas")
@@ -218,6 +219,26 @@ def main():
         fpath = state_file(a[1]); a = a[2:]
     if not a:
         show(fpath); return
+    # #153: documented front-door for the content-addressed artifact store, so
+    # recording evidence for a non-ELF / remote-oracle / manual solve no longer
+    # needs the undocumented `python3 -m ratlib.artifact …` invocation. This only
+    # exposes the existing store CLI (put/get/verify/gc); it does NOT mint a PASS
+    # or bypass the completion gate — a direct-evidence *producer* for those solve
+    # kinds is separate work (see issue #153).
+    if a[0] == "artifact":
+        import ratlib.artifact as _artifact
+        argv = a[1:]
+        # Default the store root to this challenge's .rat unless --root is given.
+        if "--root" not in argv:
+            chal_dir = os.path.dirname(fpath) if fpath else os.getcwd()
+            argv = ["--root", os.path.join(chal_dir, ".rat")] + argv
+        saved = sys.argv
+        try:
+            sys.argv = ["state artifact"] + argv
+            _artifact.main()
+        finally:
+            sys.argv = saved
+        return
     # STATE v2 is canonical. Legacy v1 is explicit inspection/import only.
     if a[0] == "migrate":
         if a[1:] not in (["--to-v2"], ["--to-v2", "--dry-run"]):
@@ -310,9 +331,10 @@ def main():
             print(json.dumps(stream_for(fpath).checkpoint(phase=ns.phase,task_id=ns.task,role=ns.role,reason=ns.reason)))
             return
         if a[1] in ("show","materialize") and len(a)==3:
-            path=os.path.join(os.path.dirname(fpath or state_file()),".rat","checkpoints",a[2]+".json")
-            try: print(open(path,encoding="utf-8").read(),end="")
-            except OSError as e: print("[state:err] %s"%e,file=sys.stderr); raise SystemExit(2)
+            try:
+                checkpoint=load_checkpoint(challenge_root(fpath),a[2])
+                print(json.dumps(checkpoint,sort_keys=True))
+            except (CheckpointError,OSError,ValueError) as e: print("[state:err] %s"%e,file=sys.stderr); raise SystemExit(2)
             return
     if a[0] in ("show", "s"):
         legacy="--legacy" in a[1:]

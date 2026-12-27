@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rat.task-event/v2",
+  "type": "object",
+  "required": ["schema", "task_id", "run_id", "phase", "role", "contract", "checkpoint_id", "inputs", "dependencies", "status", "started_at", "budget_used", "attempts", "terminal"],
+  "properties": {
+    "schema": {"const": "rat.task-event/v2"},
+    "task_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "phase": {"type": "string", "minLength": 1},
+    "role": {"type": "string", "minLength": 1},
+    "contract": {"type": "object"},
+    "checkpoint_id": {"type": "string", "minLength": 1},
+    "inputs": {"type": "array"},
+    "dependencies": {"type": "array"},
+    "status": {"enum": ["running", "repair-needed", "completed", "cancelled", "failed", "stale"]},
+    "started_at": {"type": "string"},
+    "budget_used": {"type": "object", "$comment": "Untrusted worker diagnostic; never the stop-loss authority."},
+    "attempts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/attempt"}},
+    "terminal": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/terminal"}]}
+  },
+  "$defs": {
+    "usage": {
+      "type": "object",
+      "required": ["input_tokens", "output_tokens", "estimated", "source"],
+      "properties": {
+        "input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "estimated": {"type": "boolean"},
+        "source": {"enum": ["unobserved", "provider", "captured-bytes-estimate"]}
+      },
+      "additionalProperties": false
+    },
+    "terminal": {
+      "type": "object",
+      "required": ["terminal_id", "status", "reason", "recorded_at", "recorded_monotonic_ns"],
+      "properties": {
+        "terminal_id": {"type": "string", "minLength": 1},
+        "status": {"enum": ["completed", "cancelled", "failed"]},
+        "reason": {"type": "string", "minLength": 1},
+        "recorded_at": {"type": "string"},
+        "recorded_monotonic_ns": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "attempt": {
+      "type": "object",
+      "required": ["attempt_id", "number", "status", "started_at", "started_monotonic_ns", "deadline_monotonic_ns", "monotonic_boot_id", "provider_request_id", "provider_usage", "provider_usage_events", "tool_calls", "captured_bytes", "child_process_group", "worker_budget_report", "terminal"],
+      "properties": {
+        "attempt_id": {"type": "string", "minLength": 1},
+        "number": {"type": "integer", "minimum": 1},
+        "status": {"enum": ["running", "repair-needed", "completed", "cancelled", "failed", "stale"]},
+        "started_at": {"type": "string"},
+        "started_monotonic_ns": {"type": "integer", "minimum": 0},
+        "deadline_monotonic_ns": {"type": "integer", "minimum": 1},
+        "monotonic_boot_id": {"type": ["string", "null"]},
+        "provider_request_id": {"type": ["string", "null"]},
+        "provider_usage": {"$ref": "#/$defs/usage"},
+        "provider_usage_events": {"type": "array"},
+        "tool_calls": {"type": "integer", "minimum": 0},
+        "captured_bytes": {"type": "integer", "minimum": 0},
+        "child_process_group": {"type": ["integer", "null"], "minimum": 1},
+        "worker_budget_report": {"type": ["object", "null"]},
+        "terminal": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/terminal"}]}
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
